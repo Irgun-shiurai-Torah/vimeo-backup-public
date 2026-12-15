@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import tempfile
@@ -113,6 +114,78 @@ class HotlineDerivativesTest(unittest.TestCase):
         drive = hotline.DerivativeDrive(api, "folder_fake", "map_fake_file")
         with self.assertRaisesRegex(hotline.DerivativeError, "shared publicly"):
             drive.check_privacy()
+
+    def test_automatic_runs_refuse_a_nonowner_grant(self):
+        api = Mock()
+        api.permissions.return_value.list.return_value.execute.return_value = {"permissions": [
+            {"type": "user", "role": "owner"}, {"type": "user", "role": "reader"},
+        ]}
+        drive = hotline.DerivativeDrive(api, "folder_fake", "map_fake_file")
+        drive.owner_only = True
+        with self.assertRaisesRegex(hotline.DestinationError, "owner-only"):
+            drive.check_privacy()
+
+    def test_public_catalog_requires_audio_and_an_actual_lecture_date(self):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = json.dumps([
+            {"vimeoId": "1", "hasAudio": True, "lectureDate": "2026-12-13"},
+            {"vimeoId": "2", "hasAudio": True, "lectureDate": "2026-02-31"},
+            {"vimeoId": "3", "hasAudio": False, "lectureDate": "2026-12-13"},
+            {"vimeoId": "4", "hasAudio": True, "created": "2026-12-13"},
+            {"vimeoId": "5", "hasAudio": True, "lectureDate": "2026-12-13T00:00:00Z"},
+        ]).encode()
+        with patch.object(hotline, "urlopen", return_value=response):
+            self.assertEqual(hotline.published_recordings(), {"1"})
+        archive = [{"vimeoId": str(index), "audioDriveId": f"canonical_{index:04d}"} for index in range(1, 70)]
+        self.assertEqual(len(hotline.candidates(archive, eligible={str(n) for n in range(1, 70)}, limit=None)), 69)
+
+    def test_automatic_order_prioritizes_new_items_and_wraps_the_cursor(self):
+        rows = [(str(index), f"canonical_{index:04d}") for index in range(1, 16)]
+        now = 200
+        results = {item[1]: {"next_check": now + 10} for item in rows}
+        for index in (1, 7, 14):
+            results.pop(f"canonical_{index:04d}")
+        state = {"cursor": ["5", "canonical_0005"], "results": results}
+        with patch.object(hotline, "RECENT_WINDOW", 3):
+            order = list(hotline.automatic_order(rows, state, now))
+        self.assertEqual(order, [(("14", "canonical_0014"), False),
+                                 (("1", "canonical_0001"), True), (("7", "canonical_0007"), True)])
+
+    def test_automatic_batch_quarantines_an_unfit_recording_and_keeps_advancing(self):
+        now = 1000
+        drive = Mock()
+        state = {"version": hotline.STATE_VERSION, "profile": hotline.PROFILE, "cursor": None, "results": {}}
+        drive.load_archive_state.return_value = state
+        drive.quota_remaining.return_value = None
+        drive.is_archive_source.return_value = True
+        checksum = "ab" * 16
+        source = {"name": "Original.mp3", "size": str(hotline.MAX_OUTPUT_BYTES + 1), "md5Checksum": checksum}
+        drive.metadata.side_effect = [source, source, {**source, "size": "800"}]
+        drive.existing.return_value = None
+        rows = [("3", "canonical_0003"), ("2", "canonical_0002"), ("1", "canonical_0001")]
+        with patch.object(hotline, "RECENT_WINDOW", 0), patch.object(hotline, "process", side_effect=[
+            hotline.UnfitAudio("Exceeds telephone format limit"), hotline.DerivativeError("Temporary encoder failure"),
+        ]):
+            hotline.prepare_automatic(drive, rows, 3, now=now)
+        self.assertEqual(state["cursor"], ["1", "canonical_0001"])
+        results = state["results"]
+        self.assertEqual(results["canonical_0003"]["status"], "quarantined")
+        self.assertEqual(results["canonical_0002"]["status"], "retry")
+        self.assertEqual(results["canonical_0002"]["next_check"], now + 1800)
+        self.assertEqual(results["canonical_0001"]["status"], "direct")
+        self.assertEqual(list(hotline.automatic_order(rows, state, now + 10)), [])
+        self.assertEqual(list(hotline.automatic_order(rows, state, now + 1800)), [(rows[1], True)])
+        drive.save_archive_state.assert_called_once_with(state)
+
+    def test_automatic_batch_stops_at_drive_capacity_without_mutating(self):
+        drive = Mock()
+        drive.quota_remaining.return_value = hotline.MAX_OUTPUT_BYTES
+        with self.assertRaisesRegex(hotline.DerivativeError, "insufficient free space"):
+            hotline.prepare_automatic(drive, [("1", "canonical_0001")], 1, now=1000)
+        drive.metadata.assert_not_called()
+        drive.save_archive_state.assert_not_called()
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is unavailable")
     def test_full_duration_mono_8khz_16kbps_and_8kbps(self):

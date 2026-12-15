@@ -1,6 +1,8 @@
 name: Prepare private Yemot audio
 
 on:
+  schedule:
+    - cron: '8,38 * * * *'
   workflow_run:
     workflows: [Vimeo Backup]
     types: [completed]
@@ -28,12 +30,13 @@ concurrency:
 jobs:
   prepare:
     if: >-
+      (vars.HOTLINE_DERIVATIVES_AUTOMATIC == '1' &&
+      (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-      vars.HOTLINE_DERIVATIVES_AUTOMATIC == '1' &&
-      github.event.workflow_run.head_repository.full_name == github.repository) ||
+      github.event.workflow_run.head_repository.full_name == github.repository))) ||
       (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 29
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,6 +64,9 @@ jobs:
           DERIVATIVE_VIMEO_ID: ${{ inputs.vimeo_id }}
           DERIVATIVE_BEFORE_ID: ${{ inputs.before_vimeo_id }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            exec python -u hotline_derivatives.py --automatic
+          fi
           args=(--limit "${DERIVATIVE_LIMIT:-1}")
           if [[ -n "$DERIVATIVE_VIMEO_ID" ]]; then args+=(--vimeo-id "$DERIVATIVE_VIMEO_ID"); fi
           if [[ -n "$DERIVATIVE_BEFORE_ID" ]]; then args+=(--before-vimeo-id "$DERIVATIVE_BEFORE_ID"); fi
