@@ -119,6 +119,36 @@ class DerivativeDrive:
         self.folder_id = folder_id
         self.map_id = map_id
 
+    @classmethod
+    def discover(cls, api):
+        files = api.files()
+        root = files.get(fileId="root", fields="id").execute(num_retries=3).get("id", "")
+        if not DRIVE_ID.fullmatch(root):
+            raise DerivativeError("Could not find the backup account's My Drive root")
+
+        def owned_child(parent, name, folder=True):
+            result = files.list(
+                q=f"'{parent}' in parents and 'me' in owners and name = '{name}' and trashed = false",
+                spaces="drive", corpora="user", includeItemsFromAllDrives=False, pageSize=2,
+                fields="nextPageToken,files(id,name,mimeType,parents,ownedByMe)",
+            ).execute(num_retries=3)
+            rows = result.get("files", [])
+            if len(rows) != 1 or result.get("nextPageToken"):
+                raise DerivativeError(f"Expected exactly one owner-controlled Drive item named {name}")
+            row = rows[0]
+            mime = row.get("mimeType", "")
+            valid_type = mime == FOLDER_MIME if folder else mime and not mime.startswith("application/vnd.google-apps.")
+            if (row.get("name") != name or row.get("parents") != [parent] or row.get("ownedByMe") is not True
+                    or not valid_type or not DRIVE_ID.fullmatch(row.get("id", ""))):
+                raise DerivativeError(f"The Drive item named {name} did not match its required location or type")
+            return row["id"]
+
+        backup = owned_child(root, "Vimeo Backup")
+        maps = owned_child(backup, "Maps")
+        audio_map = owned_child(maps, "audio-map.json", folder=False)
+        folder = owned_child(root, "_Yemot Hotline")
+        return cls(api, folder, audio_map)
+
     def metadata(self, file_id):
         return self.api.files().get(fileId=file_id, fields=FILE_FIELDS, supportsAllDrives=True).execute(num_retries=3)
 
@@ -285,15 +315,15 @@ def convert_batch(drive, selected, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--limit", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--limit", type=int, choices=range(1, 5), default=1)
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--vimeo-id")
     target.add_argument("--before-vimeo-id")
     args = parser.parse_args()
     folder = os.environ.get("HOTLINE_DERIVATIVE_FOLDER_ID", "").strip()
     archive_map = os.environ.get("HOTLINE_ARCHIVE_MAP_FILE_ID", "").strip()
-    if not (DRIVE_ID.fullmatch(folder) and DRIVE_ID.fullmatch(archive_map)):
-        raise DerivativeError("Configure both the private derivative folder and canonical Drive audio map")
+    if (folder or archive_map) and not (DRIVE_ID.fullmatch(folder) and DRIVE_ID.fullmatch(archive_map)):
+        raise DerivativeError("Provide both valid Drive IDs or leave both empty for My Drive discovery")
     if any(value and not VIMEO_ID.fullmatch(value) for value in (args.vimeo_id, args.before_vimeo_id)):
         raise DerivativeError("Specify a numeric Vimeo ID")
 
@@ -306,7 +336,8 @@ def main():
     info = json.loads(raw)
     scopes = info.get("scopes") or ["https://www.googleapis.com/auth/drive"]
     credentials = Credentials.from_authorized_user_info(info, scopes=scopes)
-    drive = DerivativeDrive(build("drive", "v3", credentials=credentials, cache_discovery=False), folder, archive_map)
+    api = build("drive", "v3", credentials=credentials, cache_discovery=False)
+    drive = DerivativeDrive(api, folder, archive_map) if folder else DerivativeDrive.discover(api)
     audio_map = drive.read_audio_map()
     exported = drive.exported_source_ids() if not (args.vimeo_id or args.before_vimeo_id) else ()
     selected = candidates(audio_map,args.vimeo_id,args.before_vimeo_id,exported)
