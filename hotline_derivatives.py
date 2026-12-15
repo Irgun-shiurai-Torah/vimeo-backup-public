@@ -1,0 +1,327 @@
+"""Prepare private Yemot-size MP3s from the canonical Vimeo audio map."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+FOLDER_MIME = "application/vnd.google-apps.folder"
+PROFILE = "mp3-8k-mono-v1"
+MAX_OUTPUT_BYTES = 7_075_844
+MAX_SOURCE_BYTES = 300_000_000
+MAX_MAP_BYTES = 8_000_000
+SCAN_LIMIT = 40
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,180}")
+VIMEO_ID = re.compile(r"[0-9]{1,20}")
+FILE_FIELDS = (
+    "id,name,mimeType,size,parents,trashed,md5Checksum,sha256Checksum,"
+    "properties,capabilities(canAddChildren,canDownload)"
+)
+SOURCE_PROPERTY = "irgunHotlineSourceId"
+CHECKSUM_PROPERTY = "irgunHotlineSourceChecksum"
+PROFILE_PROPERTY = "irgunHotlineProfile"
+
+
+class DerivativeError(RuntimeError):
+    """An actionable error safe to report in the public workflow log."""
+
+
+def source_checksum(file):
+    for field, length in (("md5Checksum", 32), ("sha256Checksum", 64)):
+        value = str(file.get(field) or "").lower()
+        if re.fullmatch(rf"[0-9a-f]{{{length}}}", value):
+            return value
+    raise DerivativeError("Original Drive audio has no usable checksum")
+
+
+def derivative_properties(source_id, checksum):
+    return {SOURCE_PROPERTY: source_id, CHECKSUM_PROPERTY: checksum, PROFILE_PROPERTY: PROFILE}
+
+
+def candidates(audio_map, vimeo_id=None, before=None, exported=()):
+    if not isinstance(audio_map, list):
+        raise DerivativeError("Canonical audio-map.json is not an array")
+    entries = []
+    for item in audio_map:
+        if not isinstance(item, dict):
+            raise DerivativeError("Canonical audio-map.json has an invalid entry")
+        vid, drive_id = str(item.get("vimeoId") or ""), str(item.get("audioDriveId") or "")
+        if VIMEO_ID.fullmatch(vid) and DRIVE_ID.fullmatch(drive_id):
+            if (vimeo_id is None or vid == vimeo_id) and (before is None or int(vid) < int(before)):
+                entries.append((vid, drive_id))
+    entries.sort(key=lambda entry: int(entry[0]), reverse=True)
+    unique = {}
+    for vid, drive_id in entries:
+        unique.setdefault(drive_id, vid)
+    if vimeo_id and len(unique) != 1:
+        raise DerivativeError("Expected one canonical audio source for the selected Vimeo ID")
+    ordered = list(unique.items())
+    if not vimeo_id and not before:
+        ordered.sort(key=lambda entry: entry[0] in exported)
+    return [(vid, drive_id) for drive_id, vid in ordered[:SCAN_LIMIT]]
+
+
+def probe(path):
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+             "format=duration:stream=codec_name,sample_rate,channels", "-of", "json", str(path)],
+            capture_output=True, check=True, timeout=40,
+        )
+        data = json.loads(result.stdout)
+        duration = float(data["format"]["duration"])
+        stream = data["streams"][0]
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError, KeyError) as error:
+        raise DerivativeError("Could not read source or derivative audio metadata") from error
+    if not math.isfinite(duration) or duration <= 0:
+        raise DerivativeError("Audio duration could not be verified")
+    return stream, duration
+
+
+def encode(source, destination):
+    stream, duration = probe(source)
+    if stream.get("codec_name") != "mp3":
+        raise DerivativeError("Canonical audio source is not an MP3")
+    for bitrate in (16, 8):
+        # Try the higher quality if the estimated payload fits, then use the
+        # actual encoded size to account for MP3 frames and metadata.
+        if duration * bitrate * 125 > MAX_OUTPUT_BYTES:
+            continue
+        try:
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+                 "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", "8000", "-c:a",
+                 "libmp3lame", "-b:a", f"{bitrate}k", str(destination)],
+                capture_output=True, check=True, timeout=180,
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            raise DerivativeError("FFmpeg could not encode the full source MP3") from error
+        size = destination.stat().st_size
+        if size > MAX_OUTPUT_BYTES:
+            continue
+        output, output_duration = probe(destination)
+        if (size <= 0 or output.get("codec_name") != "mp3" or output.get("sample_rate") != "8000"
+                or output.get("channels") != 1 or abs(output_duration - duration) > 1):
+            raise DerivativeError("Derivative codec, channels, sample rate, or duration did not validate")
+        return bitrate, size
+    raise DerivativeError("Full-length audio exceeds the Yemot size cap even at 8 kbps")
+
+
+class DerivativeDrive:
+    def __init__(self, api, folder_id, map_id):
+        self.api = api
+        self.folder_id = folder_id
+        self.map_id = map_id
+
+    def metadata(self, file_id):
+        return self.api.files().get(fileId=file_id, fields=FILE_FIELDS, supportsAllDrives=True).execute(num_retries=3)
+
+    def read_audio_map(self):
+        source_map = self.metadata(self.map_id)
+        parents = source_map.get("parents") or []
+        if (source_map.get("name") != "audio-map.json" or source_map.get("trashed") or len(parents) != 1
+                or not 0 < int(source_map.get("size") or 0) <= MAX_MAP_BYTES):
+            raise DerivativeError("Expected the existing Vimeo Backup/Maps/audio-map.json file")
+        maps = self.metadata(parents[0])
+        if maps.get("name") != "Maps" or maps.get("trashed") or len(maps.get("parents") or []) != 1:
+            raise DerivativeError("Canonical audio map is outside the Vimeo Backup Maps folder")
+        backup = self.metadata(maps["parents"][0])
+        destination = self.metadata(self.folder_id)
+        if (backup.get("name") != "Vimeo Backup" or backup.get("trashed")
+                or backup.get("mimeType") != FOLDER_MIME or destination.get("mimeType") != FOLDER_MIME
+                or destination.get("trashed") or destination.get("id") == backup.get("id")
+                or not backup.get("parents") or destination.get("parents") != backup.get("parents")
+                or not destination.get("capabilities", {}).get("canAddChildren")):
+            raise DerivativeError("Choose a private Drive folder alongside Vimeo Backup")
+        self.check_privacy()
+        media = self.api.files().get_media(fileId=self.map_id, supportsAllDrives=True).execute(num_retries=3)
+        if len(media) > MAX_MAP_BYTES:
+            raise DerivativeError("Canonical audio map exceeded the size limit")
+        return json.loads(media)
+
+    def check_privacy(self):
+        page = None
+        while True:
+            response = self.api.permissions().list(
+                fileId=self.folder_id, fields="nextPageToken,permissions(type)", pageSize=100,
+                pageToken=page, supportsAllDrives=True,
+            ).execute(num_retries=3)
+            if any(item.get("type") in {"anyone", "domain"} for item in response.get("permissions", [])):
+                raise DerivativeError("The derivative destination is shared publicly or domain-wide")
+            page = response.get("nextPageToken")
+            if not page:
+                return
+
+    def existing(self, name, source_id):
+        response = self.api.files().list(
+            q=f"'{self.folder_id}' in parents and name = '{name}' and trashed = false",
+            fields=f"nextPageToken,files({FILE_FIELDS})", pageSize=2, supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute(num_retries=3)
+        rows = response.get("files", [])
+        if not rows:
+            return None
+        entry = rows[0]
+        properties = entry.get("properties") or {}
+        if (len(rows) != 1 or response.get("nextPageToken") or entry.get("mimeType") != "audio/mpeg"
+                or set(properties) != {SOURCE_PROPERTY, CHECKSUM_PROPERTY, PROFILE_PROPERTY}
+                or properties.get(SOURCE_PROPERTY) != source_id or properties.get(PROFILE_PROPERTY) != PROFILE):
+            raise DerivativeError("Derivative filename is occupied by an unrelated or duplicate Drive item")
+        return entry
+
+    def exported_source_ids(self):
+        ids, page = set(), None
+        while True:
+            response = self.api.files().list(
+                q=f"'{self.folder_id}' in parents and trashed = false and mimeType = 'audio/mpeg' "
+                  f"and properties has {{ key='{PROFILE_PROPERTY}' and value='{PROFILE}' }}",
+                fields="nextPageToken,incompleteSearch,files(name,size,properties)",
+                pageSize=1000, pageToken=page, supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ).execute(num_retries=3)
+            if response.get("incompleteSearch"):
+                raise DerivativeError("Drive returned an incomplete derivative listing")
+            for entry in response.get("files", []):
+                properties = entry.get("properties") or {}
+                source_id = properties.get(SOURCE_PROPERTY, "")
+                if (DRIVE_ID.fullmatch(source_id) and entry.get("name") == f"{source_id}.yemot.mp3"
+                        and properties.get(PROFILE_PROPERTY) == PROFILE
+                        and 0 < int(entry.get("size") or 0) <= MAX_OUTPUT_BYTES):
+                    ids.add(source_id)
+            page = response.get("nextPageToken")
+            if not page:
+                return ids
+
+    def download(self, file_id, path):
+        from googleapiclient.http import MediaIoBaseDownload
+
+        media = self.api.files().get_media(fileId=file_id, supportsAllDrives=True)
+        with path.open("wb") as handle:
+            downloader = MediaIoBaseDownload(handle, media, chunksize=8 * 1024 * 1024)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk(num_retries=3)
+                if handle.tell() > MAX_SOURCE_BYTES:
+                    raise DerivativeError("Downloaded audio exceeded the source size limit")
+
+    def upload(self, path, name, properties, old):
+        from googleapiclient.http import MediaFileUpload
+
+        media = MediaFileUpload(str(path), mimetype="audio/mpeg", resumable=True, chunksize=8 * 1024 * 1024)
+        args = {"media_body": media, "fields": FILE_FIELDS, "supportsAllDrives": True}
+        if old:
+            request = self.api.files().update(fileId=old["id"], body={"properties": properties}, **args)
+        else:
+            generated = self.api.files().generateIds(count=1).execute(num_retries=3)["ids"][0]
+            request = self.api.files().create(body={
+                "id": generated, "name": name, "parents": [self.folder_id], "properties": properties,
+            }, **args)
+        entry = None
+        while entry is None:
+            _, entry = request.next_chunk(num_retries=3)
+        if not ready(entry, properties) or entry.get("size") is None or int(entry["size"]) != path.stat().st_size:
+            raise DerivativeError("Drive did not confirm the verified derivative metadata and size")
+
+
+def ready(entry, properties):
+    return (entry and entry.get("mimeType") == "audio/mpeg" and entry.get("properties") == properties
+            and 0 < int(entry.get("size") or 0) <= MAX_OUTPUT_BYTES)
+
+
+def process(drive, source_id, source, previous, properties):
+    checksum = properties[CHECKSUM_PROPERTY]
+    name = f"{source_id}.yemot.mp3"
+    with TemporaryDirectory(prefix="irgun-hotline-") as temp:
+        original = Path(temp) / "original.mp3"
+        derivative = Path(temp) / name
+        drive.download(source_id, original)
+        with original.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "md5" if len(checksum) == 32 else "sha256").hexdigest()
+        if original.stat().st_size != int(source["size"]) or digest != checksum:
+            raise DerivativeError("Source bytes changed during the Drive download")
+        bitrate, size = encode(original, derivative)
+        if source_checksum(drive.metadata(source_id)) != checksum:
+            raise DerivativeError("Source checksum changed before the derivative was ready")
+        drive.check_privacy()
+        drive.upload(derivative, name, properties, previous)
+        return bitrate, size
+
+
+def convert_batch(drive, selected, limit):
+    converted = attempted = current = small = failed = 0
+    for vid, file_id in selected:
+        if attempted >= limit:
+            break
+        try:
+            source = drive.metadata(file_id)
+            size = int(source.get("size") or 0)
+            if source.get("trashed") or not source.get("name", "").lower().endswith(".mp3"):
+                raise DerivativeError("Canonical Drive source is not an available MP3")
+            if 0 < size <= MAX_OUTPUT_BYTES:
+                small += 1
+                continue
+            if not 0 < size <= MAX_SOURCE_BYTES or source.get("capabilities", {}).get("canDownload") is False:
+                raise DerivativeError("Original MP3 cannot be downloaded within this workflow's bounds")
+            properties = derivative_properties(file_id, source_checksum(source))
+            previous = drive.existing(f"{file_id}.yemot.mp3", file_id)
+            if ready(previous, properties):
+                current += 1
+                continue
+            attempted += 1
+            bitrate, output_bytes = process(drive, file_id, source, previous, properties)
+            converted += 1
+            print(f"Vimeo {vid}: {output_bytes} bytes, {bitrate} kbps")
+        except DerivativeError as error:
+            failed += 1
+            print(f"Vimeo {vid}: {error}", file=sys.stderr)
+    print(f"Converted {converted}; already current {current}; no derivative needed {small}; reported issues {failed}.")
+    return failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--limit", type=int, choices=range(1, 5), default=2)
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--vimeo-id")
+    target.add_argument("--before-vimeo-id")
+    args = parser.parse_args()
+    folder = os.environ.get("HOTLINE_DERIVATIVE_FOLDER_ID", "").strip()
+    archive_map = os.environ.get("HOTLINE_ARCHIVE_MAP_FILE_ID", "").strip()
+    if not (DRIVE_ID.fullmatch(folder) and DRIVE_ID.fullmatch(archive_map)):
+        raise DerivativeError("Configure both the private derivative folder and canonical Drive audio map")
+    if any(value and not VIMEO_ID.fullmatch(value) for value in (args.vimeo_id, args.before_vimeo_id)):
+        raise DerivativeError("Specify a numeric Vimeo ID")
+
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+
+    raw = os.environ.get("GOOGLE_TOKEN_JSON", "").strip()
+    if not raw:
+        raise DerivativeError("The existing backup Drive OAuth secret is missing")
+    info = json.loads(raw)
+    scopes = info.get("scopes") or ["https://www.googleapis.com/auth/drive"]
+    credentials = Credentials.from_authorized_user_info(info, scopes=scopes)
+    drive = DerivativeDrive(build("drive", "v3", credentials=credentials, cache_discovery=False), folder, archive_map)
+    audio_map = drive.read_audio_map()
+    exported = drive.exported_source_ids() if not (args.vimeo_id or args.before_vimeo_id) else ()
+    selected = candidates(audio_map,args.vimeo_id,args.before_vimeo_id,exported)
+    failure_count = convert_batch(drive, selected, args.limit)
+    return int(bool(failure_count))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except DerivativeError as error:
+        raise SystemExit(str(error)) from None
+    except Exception as error:
+        # HTTP exceptions can contain private Drive URLs. Report the failure
+        # type and status without printing the credential payload or URLs.
+        status = getattr(getattr(error, "resp", None), "status", None)
+        label = f"HTTP {status}" if isinstance(status, int) else type(error).__name__
+        raise SystemExit(f"Hotline derivative workflow failed ({label}).") from None
