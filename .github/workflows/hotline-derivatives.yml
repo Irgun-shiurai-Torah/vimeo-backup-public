@@ -9,6 +9,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      archive_batch:
+        description: "Start one bounded scheduled archive batch now"
+        type: boolean
+        default: false
       max_items:
         description: "Maximum derivative encode attempts in this run (1–4)"
         type: number
@@ -30,7 +34,7 @@ concurrency:
 jobs:
   prepare:
     if: >-
-      (vars.HOTLINE_DERIVATIVES_AUTOMATIC == '1' &&
+      (vars.HOTLINE_DERIVATIVES_AUTOMATIC != '0' &&
       (github.event_name == 'schedule' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository))) ||
@@ -63,8 +67,13 @@ jobs:
           DERIVATIVE_LIMIT: ${{ inputs.max_items }}
           DERIVATIVE_VIMEO_ID: ${{ inputs.vimeo_id }}
           DERIVATIVE_BEFORE_ID: ${{ inputs.before_vimeo_id }}
+          DERIVATIVE_ARCHIVE_BATCH: ${{ inputs.archive_batch }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$DERIVATIVE_ARCHIVE_BATCH" == true ]]; then
+            if [[ -n "$DERIVATIVE_VIMEO_ID" || -n "$DERIVATIVE_BEFORE_ID" ]]; then
+              echo 'Choose either an archive batch or an exact Vimeo filter.' >&2
+              exit 1
+            fi
             exec python -u hotline_derivatives.py --automatic
           fi
           args=(--limit "${DERIVATIVE_LIMIT:-1}")
