@@ -34,24 +34,44 @@ concurrency:
 jobs:
   prepare:
     if: >-
-      (vars.HOTLINE_DERIVATIVES_AUTOMATIC != '0' &&
-      (github.event_name == 'schedule' ||
+      github.event_name == 'schedule' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.full_name == github.repository))) ||
+      github.event.workflow_run.head_repository.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
     timeout-minutes: 29
     steps:
+      - name: Check archive preparation setting
+        id: preparation
+        env:
+          ARCHIVE_PREPARATION: ${{ vars.HOTLINE_DERIVATIVES_AUTOMATIC }}
+          ARCHIVE_BATCH: ${{ inputs.archive_batch }}
+          ARCHIVE_CRON: ${{ github.event.schedule }}
+        run: |
+          printf 'Preparation trigger: %s, cron: %s, UTC: %s\n' "$GITHUB_EVENT_NAME" "${ARCHIVE_CRON:-none}" "$(date -u +%FT%TZ)"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$ARCHIVE_BATCH" != true ]]; then
+            echo 'mode=manual' >> "$GITHUB_OUTPUT"
+          elif [[ "$ARCHIVE_PREPARATION" == '0' ]]; then
+            echo 'Automatic archive preparation is paused by HOTLINE_DERIVATIVES_AUTOMATIC=0.'
+            echo 'mode=paused' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Automatic archive preparation is enabled.'
+            echo 'mode=automatic' >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.preparation.outputs.mode == 'automatic' || steps.preparation.outputs.mode == 'manual'
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - uses: actions/setup-python@v5
+        if: steps.preparation.outputs.mode == 'automatic' || steps.preparation.outputs.mode == 'manual'
         with:
           python-version: "3.12"
 
       - name: Install media and Drive dependencies
+        if: steps.preparation.outputs.mode == 'automatic' || steps.preparation.outputs.mode == 'manual'
         run: |
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             sudo apt-get update
@@ -60,6 +80,7 @@ jobs:
           python -m pip install google-api-python-client google-auth
 
       - name: Prepare bounded derivative batch
+        if: steps.preparation.outputs.mode == 'automatic' || steps.preparation.outputs.mode == 'manual'
         env:
           GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
           HOTLINE_DERIVATIVE_FOLDER_ID: ${{ secrets.HOTLINE_DERIVATIVE_FOLDER_ID }}
@@ -67,9 +88,9 @@ jobs:
           DERIVATIVE_LIMIT: ${{ inputs.max_items }}
           DERIVATIVE_VIMEO_ID: ${{ inputs.vimeo_id }}
           DERIVATIVE_BEFORE_ID: ${{ inputs.before_vimeo_id }}
-          DERIVATIVE_ARCHIVE_BATCH: ${{ inputs.archive_batch }}
+          DERIVATIVE_MODE: ${{ steps.preparation.outputs.mode }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$DERIVATIVE_ARCHIVE_BATCH" == true ]]; then
+          if [[ "$DERIVATIVE_MODE" == automatic ]]; then
             if [[ -n "$DERIVATIVE_VIMEO_ID" || -n "$DERIVATIVE_BEFORE_ID" ]]; then
               echo 'Choose either an archive batch or an exact Vimeo filter.' >&2
               exit 1
