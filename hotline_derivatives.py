@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import URLError
@@ -35,7 +35,7 @@ DAY_SECONDS = 86400
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,180}")
 VIMEO_ID = re.compile(r"[0-9]{1,20}")
 FILE_FIELDS = (
-    "id,name,mimeType,size,parents,trashed,ownedByMe,md5Checksum,sha256Checksum,"
+    "id,name,mimeType,size,parents,trashed,ownedByMe,md5Checksum,sha256Checksum,createdTime,"
     "properties,capabilities(canAddChildren,canDownload)"
 )
 SOURCE_PROPERTY = "irgunHotlineSourceId"
@@ -67,7 +67,7 @@ def derivative_properties(source_id, checksum):
     return {SOURCE_PROPERTY: source_id, CHECKSUM_PROPERTY: checksum, PROFILE_PROPERTY: PROFILE}
 
 
-def candidates(audio_map, vimeo_id=None, before=None, exported=(), *, limit=SCAN_LIMIT, eligible=None):
+def candidates(audio_map, vimeo_id=None, before=None, exported=(), *, limit=SCAN_LIMIT, lecture_dates=None):
     if not isinstance(audio_map, list):
         raise DerivativeError("Canonical audio-map.json is not an array")
     entries = []
@@ -75,10 +75,11 @@ def candidates(audio_map, vimeo_id=None, before=None, exported=(), *, limit=SCAN
         if not isinstance(item, dict):
             raise DerivativeError("Canonical audio-map.json has an invalid entry")
         vid, drive_id = str(item.get("vimeoId") or ""), str(item.get("audioDriveId") or "")
-        if VIMEO_ID.fullmatch(vid) and DRIVE_ID.fullmatch(drive_id) and (eligible is None or vid in eligible):
+        if VIMEO_ID.fullmatch(vid) and DRIVE_ID.fullmatch(drive_id) and (lecture_dates is None or vid in lecture_dates):
             if (vimeo_id is None or vid == vimeo_id) and (before is None or int(vid) < int(before)):
                 entries.append((vid, drive_id))
-    entries.sort(key=lambda entry: int(entry[0]), reverse=True)
+    # A shared canonical MP3 keeps its date-verified Vimeo identity when available.
+    entries.sort(key=lambda entry: (bool(lecture_dates and lecture_dates[entry[0]]), int(entry[0])), reverse=True)
     unique = {}
     for vid, drive_id in entries:
         unique.setdefault(drive_id, vid)
@@ -88,6 +89,26 @@ def candidates(audio_map, vimeo_id=None, before=None, exported=(), *, limit=SCAN
     if not vimeo_id and not before:
         ordered.sort(key=lambda entry: entry[0] in exported)
     return [(vid, drive_id) for drive_id, vid in ordered[:limit]]
+
+
+def verified_lecture_date(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def drive_created_date(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
 
 
 def published_recordings():
@@ -104,22 +125,19 @@ def published_recordings():
         raise DerivativeError("Published Irgun audio catalog could not be read") from error
     if not isinstance(catalog, list):
         raise DerivativeError("Published Irgun catalog has an invalid structure")
-    eligible = set()
+    published = {}
     for entry in catalog:
         if not isinstance(entry, dict) or entry.get("hasAudio") is not True:
             continue
         vid = str(entry.get("vimeoId") or entry.get("id") or "")
-        lecture_date = str(entry.get("lectureDate") or "")
-        if not VIMEO_ID.fullmatch(vid) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", lecture_date):
+        if not VIMEO_ID.fullmatch(vid):
             continue
-        try:
-            date.fromisoformat(lecture_date)
-        except ValueError:
-            continue
-        eligible.add(vid)
-    if not eligible:
-        raise DerivativeError("Published Irgun catalog returned no recordings with verified dates")
-    return eligible
+        lecture_date = verified_lecture_date(entry.get("lectureDate"))
+        if lecture_date or vid not in published:
+            published[vid] = lecture_date
+    if not published:
+        raise DerivativeError("Published Irgun catalog returned no audio recordings")
+    return published
 
 
 def probe(path):
@@ -485,7 +503,7 @@ def automatic_order(selected, state, now):
             yield item, True
 
 
-def prepare_automatic(drive, selected, limit, *, now=None):
+def prepare_automatic(drive, selected, limit, *, lecture_dates, now=None):
     now = int(time.time()) if now is None else now
     deadline = time.monotonic() + AUTOMATIC_SECONDS
     remaining = drive.quota_remaining()
@@ -516,6 +534,8 @@ def prepare_automatic(drive, selected, limit, *, now=None):
                 checksum = source_checksum(source)
                 if not 0 < size <= MAX_SOURCE_BYTES or source.get("capabilities", {}).get("canDownload") is False:
                     raise UnfitAudio("Canonical MP3 is outside the downloadable source limits")
+                if not (lecture_dates[vid] or drive_created_date(source.get("createdTime"))):
+                    raise UnfitAudio("No verified website lecture date or usable canonical Drive creation time")
                 if size <= MAX_OUTPUT_BYTES:
                     outcome = "direct"
                 else:
@@ -571,7 +591,7 @@ def prepare_automatic(drive, selected, limit, *, now=None):
     finally:
         if dirty:
             drive.save_archive_state(state)
-    print(f"Automatic archive: {len(selected)} date-verified sources, {inspected} inspected, "
+    print(f"Automatic archive: {len(selected)} public archive sources, {inspected} inspected, "
           f"{counts['converted']} converted, {counts['ready']} ready, {counts['direct']} small originals, "
           f"{counts['retry']} to retry, {counts['quarantined']} held for review.")
 
@@ -609,10 +629,11 @@ def main():
     drive.owner_only = args.automatic
     audio_map = drive.read_audio_map()
     if args.automatic:
-        selected = candidates(audio_map, eligible=published_recordings(), limit=None)
+        lecture_dates = published_recordings()
+        selected = candidates(audio_map, lecture_dates=lecture_dates, limit=None)
         if not selected:
-            raise DerivativeError("No date-verified public recordings matched the canonical Drive archive")
-        prepare_automatic(drive, selected, limit)
+            raise DerivativeError("No public audio recordings matched the canonical Drive archive")
+        prepare_automatic(drive, selected, limit, lecture_dates=lecture_dates)
         return 0
     exported = drive.exported_source_ids() if not (args.vimeo_id or args.before_vimeo_id) else ()
     selected = candidates(audio_map, args.vimeo_id, args.before_vimeo_id, exported)
