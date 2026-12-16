@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -125,7 +126,7 @@ class HotlineDerivativesTest(unittest.TestCase):
         with self.assertRaisesRegex(hotline.DestinationError, "owner-only"):
             drive.check_privacy()
 
-    def test_public_catalog_requires_audio_and_an_actual_lecture_date(self):
+    def test_public_catalog_requires_audio_and_preserves_verified_dates(self):
         response = Mock()
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
@@ -135,11 +136,25 @@ class HotlineDerivativesTest(unittest.TestCase):
             {"vimeoId": "3", "hasAudio": False, "lectureDate": "2026-12-13"},
             {"vimeoId": "4", "hasAudio": True, "created": "2026-12-13"},
             {"vimeoId": "5", "hasAudio": True, "lectureDate": "2026-12-13T00:00:00Z"},
+            {"vimeoId": "1", "hasAudio": True},
         ]).encode()
         with patch.object(hotline, "urlopen", return_value=response):
-            self.assertEqual(hotline.published_recordings(), {"1"})
+            published = hotline.published_recordings()
+        self.assertEqual(published, {"1": date(2026, 12, 13), "2": None, "4": None, "5": None})
+        # Keep the verified identity when a newer unpublished or undated Vimeo ID shares its MP3.
+        shared = [{"vimeoId": str(index), "audioDriveId": "canonical_0001"} for index in (1, 2, 3, 6)]
+        self.assertEqual(hotline.candidates(shared, lecture_dates=published), [("1", "canonical_0001")])
+        self.assertEqual(hotline.candidates(shared[1:], lecture_dates=published), [("2", "canonical_0001")])
         archive = [{"vimeoId": str(index), "audioDriveId": f"canonical_{index:04d}"} for index in range(1, 70)]
-        self.assertEqual(len(hotline.candidates(archive, eligible={str(n) for n in range(1, 70)}, limit=None)), 69)
+        self.assertEqual(len(hotline.candidates(archive, lecture_dates={str(n): None for n in range(1, 70)}, limit=None)), 69)
+
+    def test_drive_creation_time_requires_a_valid_rfc3339_timestamp(self):
+        self.assertEqual(hotline.drive_created_date("2024-02-29T23:17:14.032Z"), date(2024, 2, 29))
+        self.assertEqual(hotline.drive_created_date("2024-02-29T23:17:14-05:00"), date(2024, 2, 29))
+        for value in (None, "2026-02-29T16:36:00Z", "2026-09-15", "2026-09-15T22:00:00",
+                      "2026-09-15T25:00:00Z", "2026-09-15T11:00:00+01:99"):
+            with self.subTest(value=value):
+                self.assertIsNone(hotline.drive_created_date(value))
 
     def test_automatic_order_prioritizes_new_items_and_wraps_the_cursor(self):
         rows = [(str(index), f"canonical_{index:04d}") for index in range(1, 16)]
@@ -168,7 +183,7 @@ class HotlineDerivativesTest(unittest.TestCase):
         with patch.object(hotline, "RECENT_WINDOW", 0), patch.object(hotline, "process", side_effect=[
             hotline.UnfitAudio("Exceeds telephone format limit"), hotline.DerivativeError("Temporary encoder failure"),
         ]):
-            hotline.prepare_automatic(drive, rows, 3, now=now)
+            hotline.prepare_automatic(drive, rows, 3, lecture_dates=dict.fromkeys("123", date(2026, 12, 13)), now=now)
         self.assertEqual(state["cursor"], ["1", "canonical_0001"])
         results = state["results"]
         self.assertEqual(results["canonical_0003"]["status"], "quarantined")
@@ -179,11 +194,37 @@ class HotlineDerivativesTest(unittest.TestCase):
         self.assertEqual(list(hotline.automatic_order(rows, state, now + 1800)), [(rows[1], True)])
         drive.save_archive_state.assert_called_once_with(state)
 
+    def test_automatic_batch_falls_back_only_for_canonical_mp3s_with_valid_drive_creation_time(self):
+        drive = Mock()
+        state = {"version": hotline.STATE_VERSION, "profile": hotline.PROFILE, "cursor": None, "results": {}}
+        drive.load_archive_state.return_value = state
+        drive.quota_remaining.return_value = None
+        drive.is_archive_source.side_effect = [True, True, True, True, False]
+        checksum = "ab" * 16
+        original = {"name": "Original.mp3", "size": str(hotline.MAX_OUTPUT_BYTES + 1), "md5Checksum": checksum}
+        dated = {**original, "createdTime": "2026-09-15T17:04:10.345Z"}
+        drive.metadata.side_effect = [dated, dated, {**original, "size": "800", "createdTime": "invalid"},
+                                     {**original, "size": "800"}, dated]
+        drive.existing.side_effect = [None, {"mimeType": "audio/mpeg", "size": "500", "properties":
+                                            hotline.derivative_properties("canonical_0004", checksum)}]
+        rows = [(str(index), f"canonical_{index:04d}") for index in (5, 4, 3, 2, 1)]
+        lecture_dates = {"5": None, "4": None, "3": None, "2": date(2026, 9, 14), "1": None}
+        with patch.object(hotline, "process", return_value=(16, 800)) as process:
+            hotline.prepare_automatic(drive, rows, 5, lecture_dates=lecture_dates, now=1000)
+        process.assert_called_once_with(drive, "canonical_0005", dated, None,
+                                        hotline.derivative_properties("canonical_0005", checksum))
+        results = state["results"]
+        self.assertEqual([results[key]["status"] for _, key in rows],
+                         ["ready", "ready", "quarantined", "direct", "quarantined"])
+        self.assertEqual(results["canonical_0004"]["bytes"], 500)
+        self.assertIn("Drive creation time", results["canonical_0003"]["reason"])
+        self.assertIn("outside the MP3 archive", results["canonical_0001"]["reason"])
+
     def test_automatic_batch_stops_at_drive_capacity_without_mutating(self):
         drive = Mock()
         drive.quota_remaining.return_value = hotline.MAX_OUTPUT_BYTES
         with self.assertRaisesRegex(hotline.DerivativeError, "insufficient free space"):
-            hotline.prepare_automatic(drive, [("1", "canonical_0001")], 1, now=1000)
+            hotline.prepare_automatic(drive, [("1", "canonical_0001")], 1, lecture_dates={"1": None}, now=1000)
         drive.metadata.assert_not_called()
         drive.save_archive_state.assert_not_called()
 
