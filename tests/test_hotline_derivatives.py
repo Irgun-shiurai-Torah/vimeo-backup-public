@@ -251,10 +251,6 @@ class HotlineDerivativesTest(unittest.TestCase):
                     hotline.encode(source, result)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StandaloneDerivativeTests(unittest.TestCase):
     def test_standalone_identity_and_name_normalization(self):
         self.assertTrue(hotline.STANDALONE_ID.fullmatch("audio:a-abc123"))
@@ -285,3 +281,7 @@ class StandaloneDerivativeTests(unittest.TestCase):
         state = drive.save_archive_state.call_args.args[0]
         self.assertEqual(state["results"][source_id]["status"], "ready")
         self.assertEqual(state["results"][source_id]["bytes"], 900)
+
+
+if __name__ == "__main__":
+    unittest.main()
