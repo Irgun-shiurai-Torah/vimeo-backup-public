@@ -19,7 +19,9 @@ from urllib.request import Request, urlopen
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 PROFILE = "mp3-8k-mono-v1"
-MAX_OUTPUT_BYTES = 7_075_844
+MAX_DIRECT_BYTES = 7_075_844
+MAX_OUTPUT_BYTES = 15_000_000
+SIZE_CAP_REASON = "Full-length audio exceeds the Yemot size cap even at 8 kbps"
 MAX_SOURCE_BYTES = 300_000_000
 MAX_MAP_BYTES = 8_000_000
 SCAN_LIMIT = 40
@@ -242,7 +244,7 @@ def encode(source, destination):
                 or output.get("channels") != 1 or abs(output_duration - duration) > 1):
             raise DerivativeError("Derivative codec, channels, sample rate, or duration did not validate")
         return bitrate, size
-    raise UnfitAudio("Full-length audio exceeds the Yemot size cap even at 8 kbps")
+    raise UnfitAudio(SIZE_CAP_REASON)
 
 
 class DerivativeDrive:
@@ -622,7 +624,7 @@ def convert_batch(drive, selected, limit):
             size = int(source.get("size") or 0)
             if source.get("trashed") or not source.get("name", "").lower().endswith(".mp3"):
                 raise DerivativeError("Canonical Drive source is not an available MP3")
-            if 0 < size <= MAX_OUTPUT_BYTES:
+            if 0 < size <= MAX_DIRECT_BYTES:
                 small += 1
                 continue
             if not 0 < size <= MAX_SOURCE_BYTES or source.get("capabilities", {}).get("canDownload") is False:
@@ -652,8 +654,14 @@ def automatic_order(selected, state, now):
     cursor = state.get("cursor")
     pivot = next((index for index, item in enumerate(ordered) if key(item) < key(cursor)), 0) if cursor else 0
     fresh = [item for item in ordered[:RECENT_WINDOW] if item[1] not in state["results"]]
-    recent = set(fresh)
-    for item in fresh:
+    # A higher cap makes earlier size-only quarantines eligible immediately.
+    # Keep the existing retry delay for failures unrelated to file size.
+    size_retries = [item for item in ordered
+                    if (state["results"].get(item[1]) or {}).get("reason") == SIZE_CAP_REASON
+                    and (state["results"].get(item[1]) or {}).get("status") == "quarantined"
+                    and int((state["results"].get(item[1]) or {}).get("max_output_bytes") or MAX_DIRECT_BYTES) < MAX_OUTPUT_BYTES]
+    recent = set(fresh + size_retries)
+    for item in fresh + size_retries:
         yield item, False
     for item in ordered[pivot:] + ordered[:pivot]:
         if item in recent:
@@ -703,7 +711,7 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
                     raise UnfitAudio("No verified website lecture date or usable canonical Drive creation time")
                 # Standalone items require a derivative even when small: it supplies the
                 # verified frame count used by the Worker to verify full playback length.
-                if size <= MAX_OUTPUT_BYTES and not standalone:
+                if size <= MAX_DIRECT_BYTES and not standalone:
                     outcome = "direct"
                 else:
                     properties = derivative_properties(file_id, checksum)
@@ -745,6 +753,8 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
                 record["bytes"] = output_bytes
             if reason:
                 record["reason"] = reason
+                if reason == SIZE_CAP_REASON:
+                    record["max_output_bytes"] = MAX_OUTPUT_BYTES
                 print(f"Public recording {vid}: {outcome}: {reason}")
             results[file_id] = record
             counts[outcome] += 1
