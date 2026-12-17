@@ -1,4 +1,4 @@
-"""Prepare private Yemot-size MP3s from the canonical Vimeo audio map."""
+"""Prepare private Yemot-size MP3s from canonical Vimeo and published Drive audio."""
 
 import argparse
 import hashlib
@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,9 +32,14 @@ STATE_PROPERTY = {"irgunHotlineDerivativeState": "1"}
 STATE_VERSION = 1
 MAX_STATE_BYTES = 2_000_000
 PUBLIC_CATALOG = "https://api.irgunshiuraitorah.com/video-map"
+PUBLIC_AUDIO_CATALOG = "https://api.irgunshiuraitorah.com/audio-map"
+STANDALONE_ROOT_NAME = "Audio Shiurim"
+MAX_STANDALONE_FOLDERS = 500
+MAX_STANDALONE_FILES = 20000
 DAY_SECONDS = 86400
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,180}")
 VIMEO_ID = re.compile(r"[0-9]{1,20}")
+STANDALONE_ID = re.compile(r"audio:[A-Za-z0-9_-]{1,120}")
 FILE_FIELDS = (
     "id,name,mimeType,size,parents,trashed,ownedByMe,md5Checksum,sha256Checksum,createdTime,"
     "properties,capabilities(canAddChildren,canDownload)"
@@ -138,6 +144,59 @@ def published_recordings():
     if not published:
         raise DerivativeError("Published Irgun catalog returned no audio recordings")
     return published
+
+
+def normalized_name(value):
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = re.sub(r"[\u0591-\u05bd\u05bf-\u05c7\"'׳״’‘]", "", text)
+    return " ".join("".join(char if unicodedata.category(char)[0] in "LN" else " "
+                            for char in text).split()).lower()
+
+
+def excluded_audio_name(name):
+    if not name or str(name).lstrip().startswith(("_", ".")):
+        return True
+    label = normalized_name(name)
+    return (bool(re.search(r"(?:^| )(?:paid|private|pending|unpublished|drafts?|archived|restricted)(?: |$)", label))
+            or label in {"hls", "maps", "video", "video shiurim", "videos", "system", "trash",
+                         "recycle bin", "סל אשפה", "בתשלום", "שיעורים בתשלום", "פרטי", "ממתין"})
+
+
+def published_standalone_recordings():
+    """Use the same published standalone audio catalogue as the hotline reader."""
+    try:
+        request = Request(PUBLIC_AUDIO_CATALOG, headers={
+            "Accept": "application/json", "User-Agent": "IrgunHotline/1.0 (irgunshiuraitorah.com)",
+        })
+        with urlopen(request, timeout=30) as response:
+            contents = response.read(MAX_MAP_BYTES + 1)
+        if len(contents) > MAX_MAP_BYTES:
+            raise DerivativeError("Published standalone audio catalog exceeded the size limit")
+        catalog = json.loads(contents)
+    except (URLError, OSError, ValueError) as error:
+        raise DerivativeError("Published standalone audio catalog could not be read") from error
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("items"), list):
+        raise DerivativeError("Published standalone audio catalog has an invalid structure")
+    by_key = {}
+    for item in catalog["items"]:
+        if not isinstance(item, dict):
+            continue
+        identity = "audio:" + str(item.get("id") or "")
+        name = item.get("name")
+        try:
+            size = int(item.get("size") or 0)
+        except (ValueError, TypeError):
+            continue
+        if not STANDALONE_ID.fullmatch(identity) or not isinstance(name, str) or size <= 0:
+            continue
+        key = (normalized_name(name), size)
+        if not key[0]:
+            continue
+        if key in by_key and by_key[key] != identity:
+            by_key[key] = None  # ambiguous public title and size: never guess
+        else:
+            by_key[key] = identity
+    return {key: identity for key, identity in by_key.items() if identity}
 
 
 def probe(path):
@@ -269,6 +328,105 @@ class DerivativeDrive:
             )
         return self.archive_parents[parent_id]
 
+    def standalone_sources(self, published):
+        """Match public catalogue entries inside the one shared Audio Shiurim root."""
+        if not published:
+            return {}
+        files = self.api.files()
+        configured = os.environ.get("HOTLINE_STANDALONE_ROOT_ID", "").strip()
+        if configured:
+            if not DRIVE_ID.fullmatch(configured):
+                raise DerivativeError("Invalid standalone Audio Shiurim folder ID")
+            root = self.metadata(configured)
+        else:
+            result = files.list(
+                q=f"name = '{STANDALONE_ROOT_NAME}' and mimeType = '{FOLDER_MIME}' and trashed = false",
+                spaces="drive", corpora="user", includeItemsFromAllDrives=True,
+                supportsAllDrives=True, pageSize=2,
+                fields="nextPageToken,incompleteSearch,files(id,name,mimeType,trashed,capabilities(canListChildren))",
+            ).execute(num_retries=3)
+            roots = result.get("files", [])
+            if result.get("incompleteSearch") or result.get("nextPageToken") or len(roots) != 1:
+                raise DerivativeError("Expected one accessible Audio Shiurim root; configure its exact ID if ambiguous")
+            root = roots[0]
+        if (root.get("name") != STANDALONE_ROOT_NAME or root.get("mimeType") != FOLDER_MIME
+                or root.get("trashed") or not DRIVE_ID.fullmatch(str(root.get("id") or ""))
+                or root.get("capabilities", {}).get("canListChildren") is False):
+            raise DerivativeError("Standalone Audio Shiurim folder did not pass validation")
+        root_id = root["id"]
+        pending, seen, matches = [root_id], set(), {}
+        inspected = 0
+        while pending:
+            parent = pending.pop()
+            if parent in seen:
+                continue
+            seen.add(parent)
+            if len(seen) > MAX_STANDALONE_FOLDERS:
+                raise DerivativeError("Standalone audio folder traversal exceeded its safety limit")
+            page = None
+            while True:
+                result = files.list(
+                    q=f"'{parent}' in parents and trashed = false",
+                    fields="nextPageToken,incompleteSearch,files(id,name,mimeType,size,parents,trashed,capabilities(canDownload,canListChildren))",
+                    pageSize=1000, pageToken=page, supportsAllDrives=True, includeItemsFromAllDrives=True,
+                ).execute(num_retries=3)
+                if result.get("incompleteSearch") or not isinstance(result.get("files"), list):
+                    raise DerivativeError("Standalone audio listing was incomplete")
+                for entry in result["files"]:
+                    inspected += 1
+                    if inspected > MAX_STANDALONE_FILES:
+                        raise DerivativeError("Standalone audio listing exceeded its safety limit")
+                    source_id, name = entry.get("id"), entry.get("name")
+                    if (not DRIVE_ID.fullmatch(str(source_id or "")) or entry.get("parents") != [parent]
+                            or entry.get("trashed") or excluded_audio_name(name)):
+                        continue
+                    if entry.get("mimeType") == FOLDER_MIME:
+                        if entry.get("capabilities", {}).get("canListChildren") is not False:
+                            pending.append(source_id)
+                        continue
+                    if (entry.get("mimeType") != "audio/mpeg" or not str(name).lower().endswith(".mp3")
+                            or entry.get("capabilities", {}).get("canDownload") is False):
+                        continue
+                    try:
+                        size = int(entry.get("size") or 0)
+                    except (ValueError, TypeError):
+                        continue
+                    key = (normalized_name(name), size)
+                    identity = published.get(key)
+                    if identity and 0 < size <= MAX_SOURCE_BYTES:
+                        record = (source_id, key, parent, root_id)
+                        # Multiple originals for the same published identity are ambiguous.
+                        if identity in matches and matches[identity] != record:
+                            matches[identity] = None
+                        else:
+                            matches[identity] = record
+                page = result.get("nextPageToken")
+                if not page:
+                    break
+        return {identity: record for identity, record in matches.items() if record}
+
+    def is_standalone_source(self, source, match):
+        if not match:
+            return False
+        source_id, key, parent, root_id = match
+        if (source.get("id") != source_id or source.get("parents") != [parent]
+                or source.get("mimeType") != "audio/mpeg" or excluded_audio_name(source.get("name"))
+                or (normalized_name(source.get("name")), int(source.get("size") or 0)) != key):
+            return False
+        seen = set()
+        while parent != root_id:
+            if parent in seen or len(seen) >= 25:
+                return False
+            seen.add(parent)
+            folder = self.metadata(parent)
+            parents = folder.get("parents") or []
+            if (folder.get("mimeType") != FOLDER_MIME or folder.get("trashed")
+                    or excluded_audio_name(folder.get("name")) or len(parents) != 1
+                    or not DRIVE_ID.fullmatch(str(parents[0]))):
+                return False
+            parent = parents[0]
+        return True
+
     def check_privacy(self, file_id=None):
         target = file_id or self.folder_id
         page = None
@@ -326,7 +484,8 @@ class DerivativeDrive:
             raise DerivativeError("Private derivative progress file has an unexpected format or profile")
         cursor = state.get("cursor")
         if cursor is not None and (not isinstance(cursor, list) or len(cursor) != 2
-                                  or not VIMEO_ID.fullmatch(str(cursor[0])) or not DRIVE_ID.fullmatch(str(cursor[1]))):
+                                  or not (VIMEO_ID.fullmatch(str(cursor[0])) or STANDALONE_ID.fullmatch(str(cursor[0])))
+                                  or not DRIVE_ID.fullmatch(str(cursor[1]))):
             raise DerivativeError("Private derivative progress file has an invalid cursor")
         self.state_file_id = row["id"]
         return state
@@ -486,7 +645,8 @@ def convert_batch(drive, selected, limit):
 
 def automatic_order(selected, state, now):
     def key(item):
-        return int(item[0]), item[1]
+        identity = str(item[0])
+        return (1, identity, item[1]) if STANDALONE_ID.fullmatch(identity) else (0, int(identity), item[1])
 
     ordered = sorted(selected, key=key, reverse=True)
     cursor = state.get("cursor")
@@ -503,7 +663,8 @@ def automatic_order(selected, state, now):
             yield item, True
 
 
-def prepare_automatic(drive, selected, limit, *, lecture_dates, now=None):
+def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sources=None, now=None):
+    standalone_sources = standalone_sources or {}
     now = int(time.time()) if now is None else now
     deadline = time.monotonic() + AUTOMATIC_SECONDS
     remaining = drive.quota_remaining()
@@ -528,15 +689,20 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, now=None):
             try:
                 source = drive.metadata(file_id)
                 size = int(source.get("size") or 0)
+                standalone = STANDALONE_ID.fullmatch(str(vid)) is not None
+                valid_source = (drive.is_standalone_source(source, standalone_sources.get(vid))
+                                if standalone else drive.is_archive_source(source))
                 if (source.get("trashed") or not source.get("name", "").lower().endswith(".mp3")
-                        or not drive.is_archive_source(source)):
-                    raise UnfitAudio("Canonical source is outside the MP3 archive or unavailable")
+                        or not valid_source):
+                    raise UnfitAudio("Canonical source is outside the approved public MP3 folders or unavailable")
                 checksum = source_checksum(source)
                 if not 0 < size <= MAX_SOURCE_BYTES or source.get("capabilities", {}).get("canDownload") is False:
                     raise UnfitAudio("Canonical MP3 is outside the downloadable source limits")
-                if not (lecture_dates[vid] or drive_created_date(source.get("createdTime"))):
+                if not standalone and not (lecture_dates[vid] or drive_created_date(source.get("createdTime"))):
                     raise UnfitAudio("No verified website lecture date or usable canonical Drive creation time")
-                if size <= MAX_OUTPUT_BYTES:
+                # Standalone items require a derivative even when small: it supplies the
+                # verified frame count used by the Worker to verify full playback length.
+                if size <= MAX_OUTPUT_BYTES and not standalone:
                     outcome = "direct"
                 else:
                     properties = derivative_properties(file_id, checksum)
@@ -550,7 +716,7 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, now=None):
                         outcome = "ready"
                         if remaining is not None:
                             remaining -= output_bytes
-                        print(f"Vimeo {vid}: {output_bytes} bytes, {bitrate} kbps")
+                        print(f"Public recording {vid}: {output_bytes} bytes, {bitrate} kbps")
             except UnfitAudio as error:
                 outcome, reason = "quarantined", str(error)
             except DestinationError:
@@ -578,7 +744,7 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, now=None):
                 record["bytes"] = output_bytes
             if reason:
                 record["reason"] = reason
-                print(f"Vimeo {vid}: {outcome}: {reason}")
+                print(f"Public recording {vid}: {outcome}: {reason}")
             results[file_id] = record
             counts[outcome] += 1
             if advance_cursor:
@@ -633,7 +799,18 @@ def main():
         selected = candidates(audio_map, lecture_dates=lecture_dates, limit=None)
         if not selected:
             raise DerivativeError("No public audio recordings matched the canonical Drive archive")
-        prepare_automatic(drive, selected, limit, lecture_dates=lecture_dates)
+        try:
+            standalone_sources = drive.standalone_sources(published_standalone_recordings())
+        except DerivativeError as error:
+            # Do not interrupt an otherwise healthy Vimeo archive batch.
+            print(f"Standalone discovery deferred: {error}", file=sys.stderr)
+            standalone_sources = {}
+        canonical_ids = {source_id for _, source_id in selected}
+        standalone_sources = {identity: match for identity, match in standalone_sources.items()
+                              if match[0] not in canonical_ids}
+        selected += [(identity, match[0]) for identity, match in standalone_sources.items()]
+        prepare_automatic(drive, selected, limit, lecture_dates=lecture_dates,
+                          standalone_sources=standalone_sources)
         return 0
     exported = drive.exported_source_ids() if not (args.vimeo_id or args.before_vimeo_id) else ()
     selected = candidates(audio_map, args.vimeo_id, args.before_vimeo_id, exported)
