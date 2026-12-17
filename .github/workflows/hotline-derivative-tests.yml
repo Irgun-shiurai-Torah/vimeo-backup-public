@@ -1,0 +1,27 @@
+name: Hotline derivative regression tests
+on:
+  pull_request:
+    paths:
+      - 'hotline_derivatives.py'
+      - 'tests/test_hotline_derivatives.py'
+      - '.github/workflows/hotline-derivative-tests.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          python -m pip install google-api-python-client google-auth
+          python -m unittest discover -s tests -p test_hotline_derivatives.py
