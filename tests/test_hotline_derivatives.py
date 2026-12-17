@@ -251,5 +251,37 @@ class HotlineDerivativesTest(unittest.TestCase):
                     hotline.encode(source, result)
 
 
+class StandaloneDerivativeTests(unittest.TestCase):
+    def test_standalone_identity_and_name_normalization(self):
+        self.assertTrue(hotline.STANDALONE_ID.fullmatch("audio:a-abc123"))
+        self.assertEqual(hotline.normalized_name("  Rabbi  Smith’s - Shiur.MP3 "), "rabbi smiths shiur mp3")
+        self.assertTrue(hotline.excluded_audio_name("_private"))
+        self.assertTrue(hotline.excluded_audio_name("Paid Shiurim"))
+        self.assertFalse(hotline.excluded_audio_name("Williamsburg"))
+
+    def test_standalone_small_source_still_requires_phone_copy(self):
+        from unittest.mock import MagicMock, patch
+        source_id = "standalone_source_1"
+        identity = "audio:a-standalone"
+        match = (source_id, ("shiur mp3", 1000), "source_parent_1", "source_root_1")
+        drive = MagicMock()
+        drive.quota_remaining.return_value = None
+        drive.load_archive_state.return_value = {"version": hotline.STATE_VERSION, "profile": hotline.PROFILE,
+                                                 "cursor": None, "results": {}}
+        drive.metadata.return_value = {"id": source_id, "name": "Shiur.mp3", "size": "1000",
+                                       "mimeType": "audio/mpeg", "md5Checksum": "a" * 32}
+        drive.is_standalone_source.return_value = True
+        drive.existing.return_value = None
+        with patch.object(hotline, "process", return_value=(16, 900)) as process:
+            hotline.prepare_automatic(drive, [(identity, source_id)], 1, lecture_dates={},
+                                      standalone_sources={identity: match}, now=1000)
+        process.assert_called_once()
+        drive.is_standalone_source.assert_called_once()
+        drive.is_archive_source.assert_not_called()
+        state = drive.save_archive_state.call_args.args[0]
+        self.assertEqual(state["results"][source_id]["status"], "ready")
+        self.assertEqual(state["results"][source_id]["bytes"], 900)
+
+
 if __name__ == "__main__":
     unittest.main()
