@@ -168,6 +168,19 @@ class HotlineDerivativesTest(unittest.TestCase):
         self.assertEqual(order, [(("14", "canonical_0014"), False),
                                  (("1", "canonical_0001"), True), (("7", "canonical_0007"), True)])
 
+    def test_higher_size_cap_immediately_retries_only_old_size_quarantines(self):
+        rows = [("4", "canonical_0004"), ("3", "canonical_0003"),
+                ("2", "canonical_0002"), ("1", "canonical_0001")]
+        results = {
+            "canonical_0004": {"status": "quarantined", "reason": hotline.SIZE_CAP_REASON, "next_check": 5000},
+            "canonical_0003": {"status": "quarantined", "reason": hotline.SIZE_CAP_REASON,
+                               "max_output_bytes": hotline.MAX_OUTPUT_BYTES, "next_check": 5000},
+            "canonical_0002": {"status": "quarantined", "reason": "Other problem", "next_check": 5000},
+            "canonical_0001": {"status": "ready", "next_check": 5000},
+        }
+        state = {"cursor": None, "results": results}
+        self.assertEqual(list(hotline.automatic_order(rows, state, 1000)), [(rows[0], False)])
+
     def test_automatic_batch_quarantines_an_unfit_recording_and_keeps_advancing(self):
         now = 1000
         drive = Mock()
