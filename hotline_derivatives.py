@@ -694,7 +694,8 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
                                 if standalone else drive.is_archive_source(source))
                 if (source.get("trashed") or not source.get("name", "").lower().endswith(".mp3")
                         or not valid_source):
-                    raise UnfitAudio("Canonical source is outside the approved public MP3 folders or unavailable")
+                    raise UnfitAudio("Standalone source is outside the approved public MP3 folders or unavailable"
+                                     if standalone else "Canonical source is outside the MP3 archive or unavailable")
                 checksum = source_checksum(source)
                 if not 0 < size <= MAX_SOURCE_BYTES or source.get("capabilities", {}).get("canDownload") is False:
                     raise UnfitAudio("Canonical MP3 is outside the downloadable source limits")
