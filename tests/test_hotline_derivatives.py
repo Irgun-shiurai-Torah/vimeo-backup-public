@@ -265,6 +265,27 @@ class HotlineDerivativesTest(unittest.TestCase):
 
 
 class StandaloneDerivativeTests(unittest.TestCase):
+    def test_kh_oversized_uses_only_jerusalem_year_folder_and_import_marker(self):
+        entry = {"name": "2026-08-13 - Shiur.mp3", "mimeType": "audio/mpeg",
+                 "description": "Shiur\nKol Halashon recording 41934997 | 2026-08-13"}
+        path = ("Skver Yerushalayim", "5786")
+        self.assertEqual(hotline.kh_oversized_identity(path, entry, 25_000_000), "audio:kh-41934997")
+        self.assertIsNone(hotline.kh_oversized_identity(path, entry, 19_999_999))
+        self.assertIsNone(hotline.kh_oversized_identity(("Other City", "5786"), entry, 25_000_000))
+        self.assertIsNone(hotline.kh_oversized_identity(path, {**entry, "description": ""}, 25_000_000))
+        self.assertIsNone(hotline.kh_oversized_identity(path, {**entry, "name": "Other.mp3"}, 25_000_000))
+        self.assertIsNone(hotline.kh_oversized_identity(("Skver Yerushalayim", "Private"), entry, 25_000_000))
+
+    def test_kh_oversized_prioritized_without_duplicate_or_early_retry(self):
+        urgent = ("audio:kh-41934997", "kh_source_0001")
+        held = ("audio:kh-41934998", "kh_source_0002")
+        normal = ("audio:zzz", "normal_source_1")
+        state = {"cursor": None, "results": {held[1]: {"next_check": 5000}}}
+        order = list(hotline.automatic_order([normal, held, urgent], state, 1000))
+        self.assertEqual(order[0], (urgent, False))
+        self.assertEqual([item for item, _ in order].count(urgent), 1)
+        self.assertNotIn(held, [item for item, _ in order])
+
     def test_standalone_identity_and_name_normalization(self):
         self.assertTrue(hotline.STANDALONE_ID.fullmatch("audio:a-abc123"))
         self.assertEqual(hotline.normalized_name("  Rabbi  Smith’s - Shiur.MP3 "), "rabbi smiths shiur mp3")
