@@ -164,6 +164,21 @@ def excluded_audio_name(name):
                          "recycle bin", "סל אשפה", "בתשלום", "שיעורים בתשלום", "פרטי", "ממתין"})
 
 
+def kh_oversized_identity(path, entry, size):
+    """Recognize verified Kol Halashon imports only in the public Jerusalem year folders."""
+    if (len(path) != 2 or path[0] != "Skver Yerushalayim"
+            or not re.fullmatch(r"5[6-9][0-9]{2}", path[1])
+            or not 20_000_000 <= size <= MAX_SOURCE_BYTES
+            or entry.get("mimeType") != "audio/mpeg"):
+        return None
+    match = re.search(r"\nKol Halashon recording ([0-9]{1,8}) \| ([0-9]{4}-[0-9]{2}-[0-9]{2})\s*$",
+                      str(entry.get("description") or ""))
+    if (not match or not verified_lecture_date(match[2])
+            or not str(entry.get("name") or "").startswith(match[2] + " - ")):
+        return None
+    return "audio:kh-" + str(int(match[1]))
+
+
 def published_standalone_recordings():
     """Use the same published standalone audio catalogue as the hotline reader."""
     try:
@@ -356,10 +371,10 @@ class DerivativeDrive:
                 or root.get("capabilities", {}).get("canListChildren") is False):
             raise DerivativeError("Standalone Audio Shiurim folder did not pass validation")
         root_id = root["id"]
-        pending, seen, matches = [root_id], set(), {}
+        pending, seen, matches = [(root_id, ())], set(), {}
         inspected = 0
         while pending:
-            parent = pending.pop()
+            parent, path = pending.pop()
             if parent in seen:
                 continue
             seen.add(parent)
@@ -369,7 +384,7 @@ class DerivativeDrive:
             while True:
                 result = files.list(
                     q=f"'{parent}' in parents and trashed = false",
-                    fields="nextPageToken,incompleteSearch,files(id,name,mimeType,size,parents,trashed,capabilities(canDownload,canListChildren))",
+                    fields="nextPageToken,incompleteSearch,files(id,name,description,mimeType,size,parents,trashed,capabilities(canDownload,canListChildren))",
                     pageSize=1000, pageToken=page, supportsAllDrives=True, includeItemsFromAllDrives=True,
                 ).execute(num_retries=3)
                 if result.get("incompleteSearch") or not isinstance(result.get("files"), list):
@@ -384,7 +399,7 @@ class DerivativeDrive:
                         continue
                     if entry.get("mimeType") == FOLDER_MIME:
                         if entry.get("capabilities", {}).get("canListChildren") is not False:
-                            pending.append(source_id)
+                            pending.append((source_id, path + (name,)))
                         continue
                     if (entry.get("mimeType") != "audio/mpeg" or not str(name).lower().endswith(".mp3")
                             or entry.get("capabilities", {}).get("canDownload") is False):
@@ -394,7 +409,7 @@ class DerivativeDrive:
                     except (ValueError, TypeError):
                         continue
                     key = (normalized_name(name), size)
-                    identity = published.get(key)
+                    identity = kh_oversized_identity(path, entry, size) or published.get(key)
                     if identity and 0 < size <= MAX_SOURCE_BYTES:
                         record = (source_id, key, parent, root_id)
                         # Multiple originals for the same published identity are ambiguous.
@@ -653,6 +668,8 @@ def automatic_order(selected, state, now):
     ordered = sorted(selected, key=key, reverse=True)
     cursor = state.get("cursor")
     pivot = next((index for index, item in enumerate(ordered) if key(item) < key(cursor)), 0) if cursor else 0
+    urgent = [item for item in ordered if str(item[0]).startswith("audio:kh-")
+              and int((state["results"].get(item[1]) or {}).get("next_check") or 0) <= now]
     fresh = [item for item in ordered[:RECENT_WINDOW] if item[1] not in state["results"]]
     # A higher cap makes earlier size-only quarantines eligible immediately.
     # Keep the existing retry delay for failures unrelated to file size.
@@ -660,8 +677,9 @@ def automatic_order(selected, state, now):
                     if (state["results"].get(item[1]) or {}).get("reason") == SIZE_CAP_REASON
                     and (state["results"].get(item[1]) or {}).get("status") == "quarantined"
                     and int((state["results"].get(item[1]) or {}).get("max_output_bytes") or MAX_DIRECT_BYTES) < MAX_OUTPUT_BYTES]
-    recent = set(fresh + size_retries)
-    for item in fresh + size_retries:
+    priority = list(dict.fromkeys(urgent + fresh + size_retries))
+    recent = set(priority)
+    for item in priority:
         yield item, False
     for item in ordered[pivot:] + ordered[:pivot]:
         if item in recent:
