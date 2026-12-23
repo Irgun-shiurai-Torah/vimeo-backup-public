@@ -168,6 +168,19 @@ class HotlineDerivativesTest(unittest.TestCase):
         self.assertEqual(order, [(("14", "canonical_0014"), False),
                                  (("1", "canonical_0001"), True), (("7", "canonical_0007"), True)])
 
+    def test_new_vimeo_has_priority_over_large_standalone_backlog(self):
+        vimeo = [("1257133667", "new_vimeo_0001"), ("1256855758", "new_vimeo_0002")]
+        standalone = [(f"audio:a-{index:040d}", f"standalone_{index:04d}")
+                      for index in range(30)]
+        urgent = ("audio:kh-41934997", "kh_source_0001")
+        state = {"cursor": None, "results": {}}
+        rows = standalone + [urgent] + vimeo
+        order = list(hotline.automatic_order(rows, state, 1000))
+        self.assertEqual(order[:2], [(item, False) for item in vimeo])
+        self.assertEqual(order[2], (urgent, False))
+        self.assertEqual(len(order), len(rows))
+        self.assertEqual(len({item for item, _ in order}), len(rows))
+
     def test_higher_size_cap_immediately_retries_only_old_size_quarantines(self):
         rows = [("4", "canonical_0004"), ("3", "canonical_0003"),
                 ("2", "canonical_0002"), ("1", "canonical_0001")]
