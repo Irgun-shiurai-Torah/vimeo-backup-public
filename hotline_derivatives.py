@@ -22,6 +22,8 @@ PROFILE = "mp3-8k-mono-v1"
 MAX_DIRECT_BYTES = 7_075_844
 MAX_OUTPUT_BYTES = 15_000_000
 SIZE_CAP_REASON = "Full-length audio exceeds the Yemot size cap even at 8 kbps"
+# Confirmed upload failures that should get a verified low-bitrate telephone copy.
+LOW_BITRATE_REPAIRS = {"audio:a-9d447e0c12a52f77f36a34fdcd590b4fe5af": "f6ca9d6d23fd178328803b18892aa7b2"}
 MAX_SOURCE_BYTES = 300_000_000
 MAX_MAP_BYTES = 8_000_000
 SCAN_LIMIT = 40
@@ -233,11 +235,11 @@ def probe(path):
     return stream, duration
 
 
-def encode(source, destination):
+def encode(source, destination, *, prefer_8kbps=False):
     stream, duration = probe(source)
     if stream.get("codec_name") != "mp3":
         raise UnfitAudio("Canonical audio source is not an MP3")
-    for bitrate in (16, 8):
+    for bitrate in ((8,) if prefer_8kbps else (16, 8)):
         # Try the higher quality if the estimated payload fits, then use the
         # actual encoded size to account for MP3 frames and metadata.
         if duration * bitrate * 125 > MAX_OUTPUT_BYTES:
@@ -246,7 +248,8 @@ def encode(source, destination):
             subprocess.run(
                 ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
                  "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", "8000", "-c:a",
-                 "libmp3lame", "-b:a", f"{bitrate}k", str(destination)],
+                 "libmp3lame", "-b:a", f"{bitrate}k",
+                 *(["-write_xing", "1"] if prefer_8kbps else []), str(destination)],
                 capture_output=True, check=True, timeout=180,
             )
         except (subprocess.SubprocessError, OSError) as error:
@@ -258,6 +261,13 @@ def encode(source, destination):
         if (size <= 0 or output.get("codec_name") != "mp3" or output.get("sample_rate") != "8000"
                 or output.get("channels") != 1 or abs(output_duration - duration) > 1):
             raise DerivativeError("Derivative codec, channels, sample rate, or duration did not validate")
+        if prefer_8kbps:
+            try:
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(destination),
+                                "-map", "0:a:0", "-f", "null", "-"],
+                               capture_output=True, check=True, timeout=180)
+            except (subprocess.SubprocessError, OSError) as error:
+                raise DerivativeError("Low-bitrate telephone copy failed full decode verification") from error
         return bitrate, size
     raise UnfitAudio(SIZE_CAP_REASON)
 
@@ -610,7 +620,7 @@ def ready(entry, properties):
             and 0 < int(entry.get("size") or 0) <= MAX_OUTPUT_BYTES)
 
 
-def process(drive, source_id, source, previous, properties):
+def process(drive, source_id, source, previous, properties, *, prefer_8kbps=False):
     checksum = properties[CHECKSUM_PROPERTY]
     name = f"{source_id}.yemot.mp3"
     with TemporaryDirectory(prefix="irgun-hotline-") as temp:
@@ -621,7 +631,8 @@ def process(drive, source_id, source, previous, properties):
             digest = hashlib.file_digest(handle, "md5" if len(checksum) == 32 else "sha256").hexdigest()
         if original.stat().st_size != int(source["size"]) or digest != checksum:
             raise DerivativeError("Source bytes changed during the Drive download")
-        bitrate, size = encode(original, derivative)
+        bitrate, size = (encode(original, derivative, prefer_8kbps=True) if prefer_8kbps
+                         else encode(original, derivative))
         if source_checksum(drive.metadata(source_id)) != checksum:
             raise DerivativeError("Source checksum changed before the derivative was ready")
         drive.check_privacy()
@@ -681,7 +692,15 @@ def automatic_order(selected, state, now):
                     if (state["results"].get(item[1]) or {}).get("reason") == SIZE_CAP_REASON
                     and (state["results"].get(item[1]) or {}).get("status") == "quarantined"
                     and int((state["results"].get(item[1]) or {}).get("max_output_bytes") or MAX_DIRECT_BYTES) < MAX_OUTPUT_BYTES]
-    priority = list(dict.fromkeys(fresh_vimeo + urgent + fresh + size_retries))
+    repairs = []
+    for item in ordered:
+        checksum = LOW_BITRATE_REPAIRS.get(str(item[0]))
+        result = state["results"].get(item[1]) or {}
+        if (checksum and not (result.get("repair8") and result.get("source_checksum") == checksum)
+                and not (result.get("source_checksum") == checksum and result.get("repair8_attempted")
+                         and int(result.get("next_check") or 0) > now)):
+            repairs.append(item)
+    priority = list(dict.fromkeys(fresh_vimeo + repairs + urgent + fresh + size_retries))
     recent = set(priority)
     for item in priority:
         yield item, False
@@ -716,6 +735,8 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
             checksum = ""
             reason = ""
             output_bytes = 0
+            repair8 = False
+            repaired8 = False
             try:
                 source = drive.metadata(file_id)
                 size = int(source.get("size") or 0)
@@ -727,6 +748,7 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
                     raise UnfitAudio("Standalone source is outside the approved public MP3 folders or unavailable"
                                      if standalone else "Canonical source is outside the MP3 archive or unavailable")
                 checksum = source_checksum(source)
+                repair8 = LOW_BITRATE_REPAIRS.get(str(vid)) == checksum
                 if not 0 < size <= MAX_SOURCE_BYTES or source.get("capabilities", {}).get("canDownload") is False:
                     raise UnfitAudio("Canonical MP3 is outside the downloadable source limits")
                 if not standalone and not (lecture_dates[vid] or drive_created_date(source.get("createdTime"))):
@@ -738,11 +760,16 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
                 else:
                     properties = derivative_properties(file_id, checksum)
                     previous = drive.existing(f"{file_id}.yemot.mp3", file_id)
-                    if ready(previous, properties):
+                    prior = results.get(file_id) or {}
+                    already_repaired = (prior.get("repair8") and prior.get("source_checksum") == checksum)
+                    if ready(previous, properties) and (not repair8 or already_repaired):
                         outcome, output_bytes = "ready", int(previous["size"])
+                        repaired8 = bool(repair8 and already_repaired)
                     else:
                         attempted += 1
-                        bitrate, output_bytes = process(drive, file_id, source, previous, properties)
+                        bitrate, output_bytes = (process(drive, file_id, source, previous, properties, prefer_8kbps=True)
+                                                 if repair8 else process(drive, file_id, source, previous, properties))
+                        repaired8 = repair8 and bitrate == 8
                         counts["converted"] += 1
                         outcome = "ready"
                         if remaining is not None:
@@ -771,6 +798,10 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
                         7 * DAY_SECONDS if outcome == "quarantined" else DAY_SECONDS)
             record = {"status": outcome, "vimeo_id": vid, "source_checksum": checksum, "attempts": failures,
                       "checked_at": now, "next_check": now + interval}
+            if repair8:
+                record["repair8_attempted"] = True
+                if repaired8:
+                    record["repair8"] = True
             if output_bytes:
                 record["bytes"] = output_bytes
             if reason:
