@@ -670,6 +670,10 @@ def automatic_order(selected, state, now):
     pivot = next((index for index, item in enumerate(ordered) if key(item) < key(cursor)), 0) if cursor else 0
     urgent = [item for item in ordered if str(item[0]).startswith("audio:kh-")
               and int((state["results"].get(item[1]) or {}).get("next_check") or 0) <= now]
+    # Keep newly published Vimeo recordings ahead of the standalone archive backlog.
+    # The combined sort puts standalone IDs first, so the Vimeo window must be separate.
+    recent_vimeo = [item for item in ordered if VIMEO_ID.fullmatch(str(item[0]))][:RECENT_WINDOW]
+    fresh_vimeo = [item for item in recent_vimeo if item[1] not in state["results"]]
     fresh = [item for item in ordered[:RECENT_WINDOW] if item[1] not in state["results"]]
     # A higher cap makes earlier size-only quarantines eligible immediately.
     # Keep the existing retry delay for failures unrelated to file size.
@@ -677,7 +681,7 @@ def automatic_order(selected, state, now):
                     if (state["results"].get(item[1]) or {}).get("reason") == SIZE_CAP_REASON
                     and (state["results"].get(item[1]) or {}).get("status") == "quarantined"
                     and int((state["results"].get(item[1]) or {}).get("max_output_bytes") or MAX_DIRECT_BYTES) < MAX_OUTPUT_BYTES]
-    priority = list(dict.fromkeys(urgent + fresh + size_retries))
+    priority = list(dict.fromkeys(fresh_vimeo + urgent + fresh + size_retries))
     recent = set(priority)
     for item in priority:
         yield item, False
