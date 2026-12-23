@@ -672,7 +672,7 @@ def automatic_order(selected, state, now):
               and int((state["results"].get(item[1]) or {}).get("next_check") or 0) <= now]
     # Keep newly published Vimeo recordings ahead of the standalone archive backlog.
     # The combined sort puts standalone IDs first, so the Vimeo window must be separate.
-    recent_vimeo = [item for item in ordered if VIMEO_ID.fullmatch(str(item[0]))][:RECENT_WINDOW]
+    recent_vimeo = [item for item in ordered if str(item[0]).isdigit()][:RECENT_WINDOW]
     fresh_vimeo = [item for item in recent_vimeo if item[1] not in state["results"]]
     fresh = [item for item in ordered[:RECENT_WINDOW] if item[1] not in state["results"]]
     # A higher cap makes earlier size-only quarantines eligible immediately.
