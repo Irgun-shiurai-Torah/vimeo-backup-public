@@ -121,7 +121,7 @@ def drive_created_date(value):
         return None
 
 
-def published_recordings():
+def published_recordings(boro_groups=None):
     try:
         request = Request(PUBLIC_CATALOG, headers={
             "Accept": "application/json", "User-Agent": "IrgunHotline/1.0 (irgunshiuraitorah.com)",
@@ -142,6 +142,10 @@ def published_recordings():
         vid = str(entry.get("vimeoId") or entry.get("id") or "")
         if not VIMEO_ID.fullmatch(vid):
             continue
+        if boro_groups is not None:
+            boro_groups[vid] = boro_groups.get(vid, False) or is_boro_archive_group(
+                entry.get("location"), entry.get("locationHe"), entry.get("showcase"),
+                entry.get("series"), entry.get("program"))
         lecture_date = verified_lecture_date(entry.get("lectureDate"))
         if lecture_date or vid not in published:
             published[vid] = lecture_date
@@ -155,6 +159,18 @@ def normalized_name(value):
     text = re.sub(r"[\u0591-\u05bd\u05bf-\u05c7\"'׳״’‘]", "", text)
     return " ".join("".join(char if unicodedata.category(char)[0] in "LN" else " "
                             for char in text).split()).lower()
+
+
+def is_boro_archive_group(*labels):
+    """Treat Boro Park and Amud Yomi as one lower-priority archive group."""
+    aliases = ("boro park", "borough park", "boropark", "boroughpark",
+               "amud yomi", "amudyomi", "amud hayomi", "עמוד יומי", "עמוד היומי",
+               "בורו פארק", "בארא פארק", "בארו פארק")
+    for label in labels:
+        words = " " + normalized_name(label) + " "
+        if any(" " + alias + " " in words for alias in aliases):
+            return True
+    return False
 
 
 def excluded_audio_name(name):
@@ -355,7 +371,7 @@ class DerivativeDrive:
             )
         return self.archive_parents[parent_id]
 
-    def standalone_sources(self, published):
+    def standalone_sources(self, published, *, boro_groups=None):
         """Match public catalogue entries inside the one shared Audio Shiurim root."""
         if not published:
             return {}
@@ -421,6 +437,9 @@ class DerivativeDrive:
                     key = (normalized_name(name), size)
                     identity = kh_oversized_identity(path, entry, size) or published.get(key)
                     if identity and 0 < size <= MAX_SOURCE_BYTES:
+                        if boro_groups is not None:
+                            boro_groups[identity] = (boro_groups.get(identity, False)
+                                                     or is_boro_archive_group(*path))
                         record = (source_id, key, parent, root_id)
                         # Multiple originals for the same published identity are ambiguous.
                         if identity in matches and matches[identity] != record:
@@ -671,7 +690,7 @@ def convert_batch(drive, selected, limit):
     return failed
 
 
-def automatic_order(selected, state, now):
+def _automatic_order(selected, state, now):
     def key(item):
         identity = str(item[0])
         return (1, identity, item[1]) if STANDALONE_ID.fullmatch(identity) else (0, int(identity), item[1])
@@ -712,7 +731,30 @@ def automatic_order(selected, state, now):
             yield item, True
 
 
-def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sources=None, now=None):
+def automatic_order(selected, state, now, *, boro_groups=None):
+    base = list(_automatic_order(selected, state, now))
+    if boro_groups is None:
+        yield from base
+        return
+
+    # Preserve all existing eligibility and retry rules. First use encoding slots
+    # for other cities, then for Boro Park / Amud Yomi. Routine daily rechecks of
+    # already-ready copies are lower priority than actual outstanding encodes.
+    def priority(job):
+        (identity, file_id), _ = job
+        result = state["results"].get(file_id) or {}
+        repair = LOW_BITRATE_REPAIRS.get(str(identity))
+        needs_repair = bool(repair and not (result.get("repair8")
+                                             and result.get("source_checksum") == repair))
+        maintenance = result.get("status") in {"ready", "direct"} and not needs_repair
+        is_boro = boro_groups.get(str(identity), False)
+        return (int(maintenance), int(is_boro))
+
+    yield from sorted(base, key=priority)
+
+
+def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sources=None,
+                      now=None, boro_groups=None):
     standalone_sources = standalone_sources or {}
     now = int(time.time()) if now is None else now
     deadline = time.monotonic() + AUTOMATIC_SECONDS
@@ -724,7 +766,7 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
     counts = {"converted": 0, "ready": 0, "direct": 0, "retry": 0, "quarantined": 0}
     inspected = attempted = dirty = 0
     try:
-        for (vid, file_id), advance_cursor in automatic_order(selected, state, now):
+        for (vid, file_id), advance_cursor in automatic_order(selected, state, now, boro_groups=boro_groups):
             if attempted >= limit or inspected >= AUTOMATIC_SCAN_LIMIT or time.monotonic() >= deadline:
                 break
             if remaining is not None and remaining < MAX_OUTPUT_BYTES + MAX_STATE_BYTES:
@@ -859,12 +901,14 @@ def main():
     drive.owner_only = args.automatic
     audio_map = drive.read_audio_map()
     if args.automatic:
-        lecture_dates = published_recordings()
+        boro_groups = {}
+        lecture_dates = published_recordings(boro_groups)
         selected = candidates(audio_map, lecture_dates=lecture_dates, limit=None)
         if not selected:
             raise DerivativeError("No public audio recordings matched the canonical Drive archive")
         try:
-            standalone_sources = drive.standalone_sources(published_standalone_recordings())
+            standalone_sources = drive.standalone_sources(published_standalone_recordings(),
+                                                           boro_groups=boro_groups)
         except DerivativeError as error:
             # Do not interrupt an otherwise healthy Vimeo archive batch.
             print(f"Standalone discovery deferred: {error}", file=sys.stderr)
@@ -874,7 +918,7 @@ def main():
                               if match[0] not in canonical_ids}
         selected += [(identity, match[0]) for identity, match in standalone_sources.items()]
         prepare_automatic(drive, selected, limit, lecture_dates=lecture_dates,
-                          standalone_sources=standalone_sources)
+                          standalone_sources=standalone_sources, boro_groups=boro_groups)
         return 0
     exported = drive.exported_source_ids() if not (args.vimeo_id or args.before_vimeo_id) else ()
     selected = candidates(audio_map, args.vimeo_id, args.before_vimeo_id, exported)
