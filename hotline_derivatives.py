@@ -665,6 +665,59 @@ def process(drive, source_id, source, previous, properties, *, prefer_8kbps=Fals
         return bitrate, size
 
 
+
+def verified_vimeo_alias_candidates(drive, selected):
+    """Repair only a known archive identity mismatch, without changing source files."""
+    aliases = []
+    selected_ids = {source_id for _, source_id in selected}
+    for vid, source_id in selected:
+        # This previously verified low-bitrate repair has two identical originals.
+        # Other recordings keep their existing canonical-only selection.
+        if vid != "1211246668":
+            continue
+        source = drive.metadata(source_id)
+        parents = source.get("parents") or []
+        md5 = source.get("md5Checksum") or ""
+        sha256 = source.get("sha256Checksum") or ""
+        size = str(source.get("size") or "")
+        day = source.get("name", "")[:10]
+        if (source.get("id") != source_id or source.get("ownedByMe") is not True
+                or source.get("trashed") or source.get("mimeType") != "audio/mpeg"
+                or md5 != LOW_BITRATE_REPAIRS[vid]
+                or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+                or not size.isdigit() or not 0 < int(size) <= MAX_SOURCE_BYTES
+                or not verified_lecture_date(day) or len(parents) != 1
+                or not DRIVE_ID.fullmatch(parents[0]) or not drive.is_archive_source(source)):
+            continue
+        response = drive.api.files().list(
+            q=f"'{parents[0]}' in parents and trashed = false and 'me' in owners "
+              f"and mimeType = 'audio/mpeg' and name contains '{day}'",
+            fields=f"nextPageToken,incompleteSearch,files({FILE_FIELDS})",
+            pageSize=100, supportsAllDrives=True, includeItemsFromAllDrives=True,
+        ).execute(num_retries=3)
+        if response.get("nextPageToken") or response.get("incompleteSearch"):
+            print("Verified Vimeo alias discovery deferred: incomplete listing.")
+            continue
+        matches = []
+        for row in response.get("files", []):
+            file_id = row.get("id") or ""
+            if (not DRIVE_ID.fullmatch(file_id) or file_id in selected_ids
+                    or row.get("parents") != parents or row.get("ownedByMe") is not True
+                    or row.get("trashed") or row.get("mimeType") != "audio/mpeg"
+                    or not row.get("name", "").startswith(day)
+                    or not row.get("name", "").lower().endswith(".mp3")
+                    or str(row.get("size")) != size or row.get("md5Checksum") != md5
+                    or row.get("sha256Checksum") != sha256
+                    or row.get("capabilities", {}).get("canDownload") is False):
+                continue
+            matches.append(file_id)
+        # Never broaden to an ambiguous set of additional original files.
+        if len(matches) == 1:
+            aliases.append((vid, matches[0]))
+            selected_ids.add(matches[0])
+    return aliases
+
+
 def convert_batch(drive, selected, limit):
     converted = attempted = current = small = failed = 0
     for vid, file_id in selected:
@@ -1119,6 +1172,7 @@ def main():
             # Do not interrupt an otherwise healthy Vimeo archive batch.
             print(f"Standalone discovery deferred: {error}", file=sys.stderr)
             standalone_sources = {}
+        selected += verified_vimeo_alias_candidates(drive, selected)
         canonical_ids = {source_id for _, source_id in selected}
         standalone_sources = {identity: match for identity, match in standalone_sources.items()
                               if match[0] not in canonical_ids}
