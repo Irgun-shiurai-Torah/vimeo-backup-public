@@ -719,7 +719,10 @@ def _automatic_order(selected, state, now):
                 and not (result.get("source_checksum") == checksum and result.get("repair8_attempted")
                          and int(result.get("next_check") or 0) > now)):
             repairs.append(item)
-    priority = list(dict.fromkeys(fresh_vimeo + repairs + urgent + fresh + size_retries))
+    recovered = [item for item in ordered
+                 if (state.get("kh_source_recovery_v1", {}).get(item[1]) or {}).get("status") == "verified"
+                 and item[1] not in state["results"]]
+    priority = list(dict.fromkeys(fresh_vimeo + repairs + urgent + fresh + size_retries + recovered))
     recent = set(priority)
     for item in priority:
         yield item, False
@@ -753,6 +756,195 @@ def automatic_order(selected, state, now, *, boro_groups=None):
     yield from sorted(base, key=priority)
 
 
+
+# One bounded recovery pass for individually reconciled public KH archive sources.
+# Never relax duration validation: some original files contain zero-filled ranges.
+KH_SOURCE_RECOVERY = {
+    "audio:a-b61341d81e376034b09c224a93c1c2818675": ("459884", 3570, 14292186),
+    "audio:a-af34296f0c04fe2dbc3ebac1028062fba828": ("459897", 3619, 14487827),
+    "audio:a-e742371ccc463a090aa5e69b8d1053efb684": ("459910", 3736, 14957838),
+    "audio:a-d5c08326372c3eda94e2eaecdbe07061edda": ("459914", 3291, 13178120),
+    "audio:a-6b5daf31431d9e7f62a592dc5398ec77d4c7": ("459916", 1076, 4316333),
+    "audio:a-d9c88424b20c5c82752d74448e8ef98c7ddc": ("459918", 3952, 15822966),
+    "audio:a-e24c068e107224d5163185cd4e4236afde5a": ("459919", 3573, 14306411),
+    "audio:a-9a9377fd25b8c932b8525e7d73db6d615d05": ("459921", 3676, 14718091),
+    "audio:a-66e5ae90f554f11b2accb7ac1d76018f3522": ("459922", 3844, 15389828),
+    "audio:a-6e3b7ecc4e68e62079812b76c429699d8e69": ("459924", 3499, 14008517),
+    "audio:a-2bdce2782779c944ee9fbecd50250540db7a": ("459925", 3441, 13777076),
+    "audio:a-00ae2fcc22f93cebabf79dc41cfd651e7dbb": ("459927", 3614, 14470269),
+    "audio:a-725af0431dfb31a18d6c5a598fdca6933d81": ("459929", 2031, 8137790),
+    "audio:a-ab61d008939ee5fbde36d027a5449bbdb040": ("459930", 3720, 14894271),
+    "audio:a-97d88cd97ff5751c6281b7df278095c3fc0c": ("459932", 3857, 15440033),
+    "audio:a-2e72b8d9ec5ef7d4272ef1e644fea627b037": ("459934", 3280, 13134960),
+    "audio:a-8e372bff5426f02521ffa2cb4fc6e9f5b335": ("459935", 3418, 13686829),
+    "audio:a-b694b546b7609f31c988689a80a9b8b4c097": ("459937", 3424, 13710482),
+    "audio:a-a4fe91bbe319ba42131f2b800cd088b7ff05": ("459938", 3196, 12797066),
+    "audio:a-08ab3e30a6b1dcc5b3c4f8372a34882ade98": ("459940", 3587, 14361751),
+    "audio:a-7a757641bf9483f5219abc6c87dd27cb99f8": ("459941", 3625, 14512248),
+    "audio:a-6d1f848599535ce48c9ff675e746622089d2": ("459943", 3400, 13615215),
+    "audio:a-b35955bc6c5f7bbcfd17e726e9277050c5cb": ("459945", 2870, 11493528),
+    "audio:a-10943ca9bd205da2cc314189bb055ca3cdab": ("459946", 1654, 6630585),
+    "audio:a-4642b5500c1e4fea3daa479e0f5dcb651465": ("459948", 1589, 6370405),
+    "audio:a-b9c1d7176fd3f6e5dd488c9e4f149a2799a1": ("459951", 3699, 14809210),
+    "audio:a-dc93fc0ad07dd18c9e21dc903da9acb2fcdf": ("459952", 3929, 15730786),
+    "audio:a-1598b5debdf57313ec0ef1ea44fd089f50b3": ("35378439", 15198, 60934528),
+}
+
+class KHRecoveryError(RuntimeError):
+    pass
+
+
+def kh_full_audio(path, expected_seconds):
+    """A successful decoder alone is insufficient: also check decoded sample duration."""
+    try:
+        stream, reported = probe(path)
+        if stream.get("codec_name") != "mp3" or abs(reported - expected_seconds) > 2:
+            return False
+        r = subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path), "-map", "0:a:0",
+             "-af", "asetpts=N/SR/TB", "-progress", "pipe:1", "-nostats", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=180,
+        )
+        times = re.findall(r"^out_time_us=(\d+)$", r.stdout, re.M)
+        return (r.returncode == 0 and not r.stderr.strip() and bool(times)
+                and "progress=end" in r.stdout and abs(int(times[-1]) / 1e6 - expected_seconds) <= 2)
+    except (DerivativeError, OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def kh_download_verified_size(kh_id, size, path, deadline):
+    padded = kh_id.zfill(8)
+    url = "https://www.kolhalashon.com/mp3/NewArchive/" + padded[:5] + "/" + padded + ".mp3"
+    with path.open("wb") as out:
+        for start in range(0, size, 4 * 1024 * 1024):
+            if time.monotonic() >= deadline:
+                raise KHRecoveryError("Recovery time budget reached")
+            end = min(size - 1, start + 4 * 1024 * 1024 - 1)
+            request = Request(url, headers={
+                "Range": f"bytes={start}-{end}", "Accept": "audio/mpeg",
+                "Accept-Encoding": "identity", "User-Agent": "Mozilla/5.0",
+                "Referer": "https://www.kolhalashon.com/",
+            })
+            with urlopen(request, timeout=25) as response:
+                if not response.geturl().startswith(("https://www.kolhalashon.com/", "https://kolhalashon.com/")):
+                    raise KHRecoveryError("Unexpected archive download destination")
+                if response.headers.get_content_type() not in {"audio/mpeg", "audio/mp3", "application/octet-stream"}:
+                    raise KHRecoveryError("Archive did not return audio")
+                if response.status == 200 and start == 0 and response.headers.get("Content-Length") == str(size):
+                    data = response.read(size + 1)
+                    if len(data) != size:
+                        raise KHRecoveryError("Archive full download length mismatch")
+                    out.write(data)
+                    break
+                if response.status != 206 or response.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
+                    raise KHRecoveryError("Archive range/size mismatch")
+                data = response.read(end - start + 2)
+                if len(data) != end - start + 1:
+                    raise KHRecoveryError("Archive returned an incomplete range")
+                out.write(data)
+    if path.stat().st_size != size:
+        raise KHRecoveryError("Archive source length mismatch")
+
+
+def kh_recover_source(drive, identity, file_id, match, deadline):
+    kh_id, expected, size = KH_SOURCE_RECOVERY[identity]
+    source = drive.metadata(file_id)
+    if (not drive.is_standalone_source(source, match) or source.get("ownedByMe") is not True
+            or source.get("trashed") or int(source.get("size") or 0) != size
+            or not re.fullmatch(r"[a-f0-9]{32}", str(source.get("md5Checksum") or ""))):
+        raise KHRecoveryError("Approved original identity, ownership or size did not match")
+    old_md5 = source["md5Checksum"]
+    with TemporaryDirectory(prefix="irgun-kh-recovery-") as tmp:
+        original, recovered = Path(tmp) / "original.mp3", Path(tmp) / "recovered.mp3"
+        drive.download(file_id, original)
+        old = original.read_bytes()
+        if len(old) != size or hashlib.md5(old).hexdigest() != old_md5:
+            raise KHRecoveryError("Original changed during inspection")
+        if kh_full_audio(original, expected):
+            return "already intact"
+        gaps = list(re.finditer(rb"\x00{65536,}", old))
+        if not gaps:
+            raise KHRecoveryError("Audio failed full validation without confirmed zero-filled damage")
+        kh_download_verified_size(kh_id, size, recovered, deadline)
+        new = recovered.read_bytes()
+        if new == old or not kh_full_audio(recovered, expected):
+            raise KHRecoveryError("Downloaded archive source did not pass complete audio validation")
+        if re.search(rb"\x00{65536,}", new):
+            raise KHRecoveryError("Downloaded archive still contains a large zero-filled range")
+        cursor = 0
+        for gap in gaps:
+            if old[cursor:gap.start()] != new[cursor:gap.start()]:
+                raise KHRecoveryError("Intact bytes did not match the original archive")
+            cursor = gap.end()
+        if old[cursor:] != new[cursor:]:
+            raise KHRecoveryError("Intact bytes did not match the original archive")
+        # Preserve the damaged original as a permanently pinned Drive revision.
+        # Never change its file ID, name, parents, sharing or catalog identity.
+        files = drive.api.files()
+        fields = "id,name,parents,size,md5Checksum,headRevisionId,ownedByMe,trashed,mimeType"
+        before = files.get(fileId=file_id, fields=fields, supportsAllDrives=True).execute(num_retries=3)
+        if (before.get("md5Checksum") != old_md5 or before.get("name") != source.get("name")
+                or before.get("parents") != source.get("parents") or before.get("ownedByMe") is not True
+                or before.get("trashed") or not before.get("headRevisionId")):
+            raise KHRecoveryError("Original changed before recovery")
+        rev = before["headRevisionId"]
+        revision = drive.api.revisions().get(fileId=file_id, revisionId=rev,
+                                             fields="id,md5Checksum,keepForever").execute(num_retries=3)
+        if revision.get("md5Checksum") != old_md5:
+            raise KHRecoveryError("Original revision could not be verified")
+        if not revision.get("keepForever"):
+            revision = drive.api.revisions().update(fileId=file_id, revisionId=rev,
+                body={"keepForever": True}, fields="id,md5Checksum,keepForever").execute(num_retries=3)
+        if not revision.get("keepForever") or revision.get("md5Checksum") != old_md5:
+            raise KHRecoveryError("Original revision was not preserved")
+        before_again = files.get(fileId=file_id, fields=fields, supportsAllDrives=True).execute(num_retries=3)
+        if before_again != before:
+            raise KHRecoveryError("Original metadata changed during backup")
+        from googleapiclient.http import MediaFileUpload
+        media = MediaFileUpload(str(recovered), mimetype="audio/mpeg", resumable=True,
+                                chunksize=4 * 1024 * 1024)
+        request = files.update(fileId=file_id, media_body=media, fields=fields, supportsAllDrives=True)
+        result = None
+        while result is None:
+            _, result = request.next_chunk(num_retries=3)
+        new_md5 = hashlib.md5(new).hexdigest()
+        if (result.get("id") != file_id or result.get("md5Checksum") != new_md5
+                or int(result.get("size") or 0) != size or result.get("parents") != source.get("parents")
+                or result.get("name") != source.get("name")):
+            raise KHRecoveryError("Drive did not verify the recovered original")
+        return "restored full original; old revision pinned"
+
+
+def kh_recover_pending(drive, selected, standalone_sources, state, now, boro_groups, deadline, limit):
+    recovery = state.setdefault("kh_source_recovery_v1", {})
+    targets = dict(selected)
+    attempted = 0
+    for identity in KH_SOURCE_RECOVERY:
+        file_id = targets.get(identity)
+        if not file_id or not boro_groups.get(identity) or identity not in standalone_sources:
+            continue
+        prior = recovery.get(file_id) or {}
+        if prior.get("status") == "verified" or int(prior.get("next_check") or 0) > now:
+            continue
+        if attempted >= min(5, limit) or time.monotonic() >= deadline - 180:
+            break
+        attempted += 1
+        try:
+            result = kh_recover_source(drive, identity, file_id, standalone_sources[identity], deadline - 180)
+            recovery[file_id] = {"status": "verified", "checked_at": now}
+            # Only a fully verified original can bypass its old quarantine once.
+            state["results"].pop(file_id, None)
+            print(f"KH recovery {KH_SOURCE_RECOVERY[identity][0]}: {result}")
+        except KHRecoveryError as error:
+            recovery[file_id] = {"status": "retry", "checked_at": now, "next_check": now + 3600}
+            print(f"KH recovery {KH_SOURCE_RECOVERY[identity][0]}: {error}; unchanged or verification required")
+        except Exception as error:
+            recovery[file_id] = {"status": "retry", "checked_at": now, "next_check": now + 3600}
+            print(f"KH recovery {KH_SOURCE_RECOVERY[identity][0]}: {type(error).__name__}; retry later")
+        drive.save_archive_state(state)
+
+
+
 def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sources=None,
                       now=None, boro_groups=None):
     standalone_sources = standalone_sources or {}
@@ -763,6 +955,14 @@ def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sourc
         raise DerivativeError("Drive storage has insufficient free space for the next telephone copy")
     state = drive.load_archive_state()
     results = state["results"]
+    if standalone_sources and boro_groups is not None:
+        other_pending = any(
+            not boro_groups.get(str(identity), False)
+            and (results.get(file_id) or {}).get("status") not in {"ready", "direct"}
+            for (identity, file_id), _ in automatic_order(selected, state, now, boro_groups=boro_groups)
+        )
+        if not other_pending:
+            kh_recover_pending(drive, selected, standalone_sources, state, now, boro_groups, deadline, limit)
     counts = {"converted": 0, "ready": 0, "direct": 0, "retry": 0, "quarantined": 0}
     inspected = attempted = dirty = 0
     try:
