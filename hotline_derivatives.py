@@ -23,7 +23,13 @@ MAX_DIRECT_BYTES = 7_075_844
 MAX_OUTPUT_BYTES = 15_000_000
 SIZE_CAP_REASON = "Full-length audio exceeds the Yemot size cap even at 8 kbps"
 # Confirmed upload failures that should get a verified low-bitrate telephone copy.
-LOW_BITRATE_REPAIRS = {"audio:a-9d447e0c12a52f77f36a34fdcd590b4fe5af": "f6ca9d6d23fd178328803b18892aa7b2"}
+LOW_BITRATE_REPAIRS = {
+    "audio:a-9d447e0c12a52f77f36a34fdcd590b4fe5af": "f6ca9d6d23fd178328803b18892aa7b2",
+    # These three exact originals passed strict full-source and telephone audio decoding.
+    "1073665821": "a0f350d29b90bb9487e9b2ff9477fb24",
+    "1211246668": "b040ee65b4445e4a1f15b596f8f7cf29",
+    "audio:a-71ca111d3dd1794fd7d7b9f546ec08ede263": "02715a3da5385479fbf7bcd3dbbfde5a",
+}
 MAX_SOURCE_BYTES = 300_000_000
 MAX_MAP_BYTES = 8_000_000
 SCAN_LIMIT = 40
