@@ -277,6 +277,65 @@ class HotlineDerivativesTest(unittest.TestCase):
                     hotline.encode(source, result)
 
 
+class VerifiedVimeoAliasTests(unittest.TestCase):
+    def setUp(self):
+        self.vid = "1211246668"
+        self.source_id = "canonical_source_1"
+        self.alias_id = "identical_source_1"
+        self.source = {
+            "id": self.source_id, "name": "2026-07-20 - Original.mp3",
+            "ownedByMe": True, "parents": ["verified_archive_parent"],
+            "mimeType": "audio/mpeg", "size": "83996590",
+            "md5Checksum": hotline.LOW_BITRATE_REPAIRS[self.vid],
+            "sha256Checksum": "a" * 64, "capabilities": {"canDownload": True},
+        }
+        self.alias = {**self.source, "id": self.alias_id,
+                      "name": "2026-07-20 - Identical original.mp3"}
+        self.drive = Mock()
+        self.drive.metadata.return_value = self.source
+        self.drive.is_archive_source.return_value = True
+        self.list_result = self.drive.api.files.return_value.list.return_value.execute
+        self.list_result.return_value = {"files": [self.source, self.alias]}
+        self.selected = [(self.vid, self.source_id)]
+
+    def test_accepts_only_exact_byte_identical_owned_archive_alias(self):
+        self.list_result.return_value["files"] += [
+            {**self.alias, "id": "different_hash_file", "sha256Checksum": "b" * 64},
+            {**self.alias, "id": "different_parent_file", "parents": ["another_archive_parent"]},
+            {**self.alias, "id": "unowned_source_file", "ownedByMe": False},
+            {**self.alias, "id": "wrong_size_file", "size": "1"},
+        ]
+        result = hotline.verified_vimeo_alias_candidates(self.drive, self.selected)
+        self.assertEqual(result, [(self.vid, self.alias_id)])
+        self.drive.api.files.return_value.create.assert_not_called()
+        self.drive.api.files.return_value.update.assert_not_called()
+        order = list(hotline.automatic_order(
+            self.selected + result,
+            {"cursor": None, "results": {self.source_id: {
+                "status": "ready", "repair8": True,
+                "source_checksum": self.source["md5Checksum"], "next_check": 5000,
+            }}}, 1000))
+        self.assertEqual(order[0][0], (self.vid, self.alias_id))
+
+    def test_refuses_ambiguous_incomplete_or_already_selected_alias(self):
+        self.list_result.return_value = {"files": [
+            self.source, self.alias, {**self.alias, "id": "second_identical_file"}]}
+        self.assertEqual(hotline.verified_vimeo_alias_candidates(self.drive, self.selected), [])
+        self.list_result.return_value = {"files": [self.alias], "nextPageToken": "more"}
+        self.assertEqual(hotline.verified_vimeo_alias_candidates(self.drive, self.selected), [])
+        self.list_result.return_value = {"files": [self.source, self.alias]}
+        self.assertEqual(hotline.verified_vimeo_alias_candidates(
+            self.drive, self.selected + [("999999", self.alias_id)]), [])
+
+    def test_does_not_broaden_other_repairs_or_unverified_source(self):
+        self.assertEqual(hotline.verified_vimeo_alias_candidates(
+            self.drive, [("1073665821", self.source_id)]), [])
+        self.drive.metadata.assert_not_called()
+        self.drive.metadata.return_value = {**self.source, "md5Checksum": "b" * 32}
+        self.assertEqual(hotline.verified_vimeo_alias_candidates(self.drive, self.selected), [])
+        self.drive.api.files.return_value.list.assert_not_called()
+
+
 class StandaloneDerivativeTests(unittest.TestCase):
     def test_kh_oversized_uses_only_jerusalem_year_folder_and_import_marker(self):
         entry = {"name": "2026-08-13 - Shiur.mp3", "mimeType": "audio/mpeg",
