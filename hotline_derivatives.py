@@ -848,6 +848,48 @@ KH_SOURCE_RECOVERY = {
     "audio:a-dc93fc0ad07dd18c9e21dc903da9acb2fcdf": ("459952", 3929, 15730786),
     "audio:a-1598b5debdf57313ec0ef1ea44fd089f50b3": ("35378439", 15198, 60934528),
 }
+# Owner-approved permanent corrupt-source exclusions, verified 2026-12-28.
+# Exact (public catalog identity, KH source ID, private Drive file ID) SHA-256.
+# Do not publish raw Drive IDs or skip unverified replacement sources.
+KH_PERMANENT_CORRUPT_HASHES = frozenset({
+    "557103e16e8efea27135174a3ff1585ea24de2a65c2d2a903952edbcd9ff8916",  # 459884
+    "c62d1f6559d21b04aac02235d47f383b0017815c68fe79f49edbadf598ae38ae",  # 459897
+    "64f945f062443184dd1822b8e8afce118bc407042ad06bac7fc2c6c09e613e26",  # 459910
+    "67c2952340c2b30c01c507edae3d1be4395e66730d827f381df3a74032bfdb8b",  # 459914
+    "37b4908b9711ed12392323c62804854a03c62e07a17da7f65b8b8d07728ef710",  # 459916
+    "210c6016a8a14ef01545fe9061c9263dbc6bf3a7587d4b1196ac212d848e6cd2",  # 459918
+    "783a6cba75d7f9b980ba279c94883677d64e44336a330d43d5832005c830edb8",  # 459919
+    "1f9fb067a7a9ba43a87425f92d2ca5630251b7b60dbc3a4824a58f70cf7a36bd",  # 459921
+    "527e80a57aea1fda80792a0f542b0cb541ebcb600f770c88cf11eaca4e94abde",  # 459922
+    "6e0b9326a9a15556cd1ac9f3ccf9da6b33fe2eb5a498e758a34f06eb7b64eb9b",  # 459924
+    "c3225e2316921035fb706d4ca9eb42697853455bb358959110595fc8d0426b08",  # 459925
+    "d983e99aaa4d54c47a5feb876917ff87d186d0b7013ee5ef95e31d1dd961d637",  # 459927
+    "ffa1e1a5ef34d1f50989d33d6f9be5bc8aa7d4586038f66fb99dd40c65a0c675",  # 459929
+    "da0e5287c3803c5ccbe99768fcc58ae8224c4f712015b4e1ed5e70b424c9c774",  # 459930
+    "45aab2de709e6a303837c140d3b680e2f203825e225d860be80c6d8222391cd1",  # 459932
+    "dac3216d68bb68ef1d39e13fd385fc113b2c4491f661ba45b830e8784121a67a",  # 459934
+    "8cf2c0086b61b4da7c42c1d13e9f0ff8231eb1a4dee56e03621cabdd76048b54",  # 459935
+    "6f1d4c46f5f4d6eaccd05f1be56ded1bec48040c2dc2c8385aeeee1b354cde8d",  # 459937
+    "44a3478beaa4fba8dac44eb7c033c1cbfb639609700b71a5c147336a5c49e078",  # 459938
+    "55c3ef6bbfe1056e99248931f643d7df9fccb6fa4097f97cd5e1068593e77526",  # 459940
+    "60e9bf312d1a99b21a2d108d5dfcdefa7d4c77c9cc681d01c3701e596eab9975",  # 459941
+    "6433ee7d07322586768703ec846d628a04c549eea1ae2d7d5e66c887342dc8da",  # 459943
+    "c2590a8d0cf897e41046d81f2040441348d960d3929bf06bcd5273372b61c9c5",  # 459945
+    "f3eab9c1f802ea5ba746bab63f51dbb41352ce2ac2207e13a8ae174e9f52c1a2",  # 459946
+    "c99473b0b9dc5d08ed7058b46b0b035ac92eed1a5710123dbe374439672f70ba",  # 459948
+    "e39bb05df5a566bc447e11e3cdc46b99ee943c88ff99e47a18c1620ae86496b8",  # 459951
+    "4edc19333a5ff3fb6e451df7f1e65521b6a6beba1c49c6475897d389c7cd89a7",  # 459952
+    "853755cdf90cb5fe91a4bd5b7b86736e854684ee34f282de99dffeba4c17e6e9",  # 35378439
+})
+
+
+def kh_permanently_excluded(identity, file_id):
+    match = KH_SOURCE_RECOVERY.get(identity)
+    if not match or not file_id:
+        return False
+    triple = "|".join((identity, match[0], file_id))
+    return hashlib.sha256(triple.encode("utf-8")).hexdigest() in KH_PERMANENT_CORRUPT_HASHES
+
 
 class KHRecoveryError(RuntimeError):
     pass
@@ -982,6 +1024,8 @@ def kh_recover_pending(drive, selected, standalone_sources, state, now, boro_gro
         file_id = targets.get(identity)
         if not file_id or not boro_groups.get(identity) or identity not in standalone_sources:
             continue
+        if kh_permanently_excluded(identity, file_id):
+            continue
         prior = recovery.get(file_id) or {}
         if prior.get("status") == "verified" or int(prior.get("next_check") or 0) > now:
             continue
@@ -1007,6 +1051,14 @@ def kh_recover_pending(drive, selected, standalone_sources, state, now, boro_gro
 def prepare_automatic(drive, selected, limit, *, lecture_dates, standalone_sources=None,
                       now=None, boro_groups=None):
     standalone_sources = standalone_sources or {}
+    # Filters only the 28 exact approved corrupt sources before any automatic
+    # recovery, metadata inspection, or ordinary conversion attempt.
+    permitted = [(identity, file_id) for identity, file_id in selected
+                 if not kh_permanently_excluded(identity, file_id)]
+    permanently_excluded = len(selected) - len(permitted)
+    if permanently_excluded:
+        print(f"KH permanent corrupt-source skips: {permanently_excluded}")
+    selected = permitted
     now = int(time.time()) if now is None else now
     deadline = time.monotonic() + AUTOMATIC_SECONDS
     remaining = drive.quota_remaining()
