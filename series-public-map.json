@@ -2,7 +2,7 @@
   "version": 1,
   "library": "series",
   "mode": "staging",
-  "generatedAt": "2027-01-01T01:14:22.857258Z",
+  "generatedAt": "2027-01-01T01:25:20.669031Z",
   "items": [
     {
       "id": "series-f15425d6c4a5ccaa29bf98c7",
@@ -2777,6 +2777,36 @@
       "public": true,
       "autoImported": true,
       "series": "Short Word for Shabbos"
+    },
+    {
+      "id": "series-246461f92becbf306d318815",
+      "library": "series",
+      "speaker": "Rabbi Meilech Biderman",
+      "title": "ר' מיילך בידרמן ליל שישי שמות תשפ-ז",
+      "year": 5787,
+      "parsha": "Shemot",
+      "parshas": [
+        "Shemot"
+      ],
+      "holiday": null,
+      "hidden": false,
+      "hasAudio": true,
+      "hasVideo": true,
+      "audioReady": true,
+      "videoReady": true,
+      "hlsReady": true,
+      "previewReady": false,
+      "posterReady": true,
+      "audioFormat": "mp3",
+      "mediaType": "video",
+      "status": "ready",
+      "created": "2027-01-01T01:18:33Z",
+      "sourceModified": "2026-12-31T23:07:04Z",
+      "originalFilename": "ר' מיילך בידרמן ליל שישי שמות תשפ-ז.mp4",
+      "originalFormat": "mp4",
+      "public": true,
+      "autoImported": true,
+      "series": "Leil Shishi"
     },
     {
       "id": "series-eff5667d56e8fd20fa51cf12",
